@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const REPO: &str = "PlayInSpirits/OSEK-unofficial-app";
-const PREFIX: &str = "OSEK-Linux-v";
+const LINUX_PREFIX: &str = "OSEK-Linux-v";
+const RELEASE_PREFIX: &str = "OSEK-v";
 const MAX_ARCHIVE_SIZE: u64 = 500 * 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -32,6 +33,8 @@ struct Asset {
 pub struct Release {
     pub version: Version,
     pub url: String,
+    #[serde(default)]
+    tag: String,
     size: u64,
     digest: String,
 }
@@ -52,18 +55,30 @@ pub fn check(installed: &Version) -> Result<Option<Release>, Box<dyn Error>> {
     Ok(latest(&response.json::<Vec<GithubRelease>>()?, installed))
 }
 
+fn release_version(tag: &str) -> Option<Version> {
+    if let Some(raw) = tag.strip_prefix(LINUX_PREFIX) {
+        return raw.parse().ok();
+    }
+    let raw = tag.strip_prefix(RELEASE_PREFIX)?;
+    raw.parse().or_else(|_| format!("{raw}.0").parse()).ok()
+}
+
+fn linux_asset_name(version: &Version) -> String {
+    format!("{LINUX_PREFIX}{version}-x86_64.tar.gz")
+}
+
 fn latest(releases: &[GithubRelease], installed: &Version) -> Option<Release> {
     releases
         .iter()
         .filter(|release| !release.draft && !release.prerelease)
         .filter_map(|release| {
             let tag = &release.tag_name;
-            let version: Version = tag.strip_prefix(PREFIX)?.parse().ok()?;
+            let version = release_version(tag)?;
             if &version <= installed || !version.pre.is_empty() || !version.build.is_empty() {
                 return None;
             }
 
-            let asset_name = format!("{tag}-x86_64.tar.gz");
+            let asset_name = linux_asset_name(&version);
             let asset = release.assets.iter().find(|asset| {
                 asset.name == asset_name
                     && asset.state == "uploaded"
@@ -76,6 +91,7 @@ fn latest(releases: &[GithubRelease], installed: &Version) -> Option<Release> {
             Some(Release {
                 version,
                 url: format!("https://github.com/{REPO}/releases/tag/{tag}"),
+                tag: tag.clone(),
                 size: asset.size,
                 digest: digest.to_ascii_lowercase(),
             })
@@ -85,7 +101,7 @@ fn latest(releases: &[GithubRelease], installed: &Version) -> Option<Release> {
 
 impl Release {
     fn archive(&self, directory: &Path) -> PathBuf {
-        directory.join(format!("{PREFIX}{}-x86_64.tar.gz", self.version))
+        directory.join(linux_asset_name(&self.version))
     }
 
     pub fn download(&self, directory: &Path) -> Result<(), Box<dyn Error>> {
@@ -97,7 +113,15 @@ impl Release {
         if crate::install::digest_matches(&target, self.size, &self.digest)? {
             return Ok(());
         }
-        let tag = format!("{PREFIX}{}", self.version);
+        let tag = if self.tag.is_empty() {
+            format!("{LINUX_PREFIX}{}", self.version)
+        } else {
+            self.tag.clone()
+        };
+        if release_version(&tag).as_ref() != Some(&self.version) {
+            return Err("Linux update tag does not match the release version".into());
+        }
+        let asset_name = linux_asset_name(&self.version);
         let client = Client::builder()
             .https_only(true)
             .timeout(Duration::from_secs(180))
@@ -106,7 +130,7 @@ impl Release {
             .build()?;
         let response = client
             .get(format!(
-                "https://github.com/{REPO}/releases/download/{tag}/{tag}-x86_64.tar.gz"
+                "https://github.com/{REPO}/releases/download/{tag}/{asset_name}"
             ))
             .send()?
             .error_for_status()?;
@@ -224,6 +248,30 @@ mod tests {
         let release = latest(&releases, &Version::new(0, 1, 0)).unwrap();
         assert_eq!(release.version, Version::new(0, 10, 0));
         assert!(release.url.ends_with("/OSEK-Linux-v0.10.0"));
+        assert!(latest(&releases, &release.version).is_none());
+        releases.push(GithubRelease {
+            tag_name: "OSEK-v0.85".into(),
+            draft: false,
+            prerelease: false,
+            assets: vec![
+                Asset {
+                    name: "OSEK-Windows-v0.85.zip".into(),
+                    state: "uploaded".into(),
+                    size: 12,
+                    digest: Some(format!("sha256:{}", "b".repeat(64))),
+                },
+                Asset {
+                    name: "OSEK-Linux-v0.85.0-x86_64.tar.gz".into(),
+                    state: "uploaded".into(),
+                    size: 34,
+                    digest: Some(format!("sha256:{}", "c".repeat(64))),
+                },
+            ],
+        });
+        let release = latest(&releases, &release.version).unwrap();
+        assert_eq!(release.version, Version::new(0, 85, 0));
+        assert_eq!(release.tag, "OSEK-v0.85");
+        assert_eq!(release.size, 34);
         assert!(latest(&releases, &release.version).is_none());
     }
 }

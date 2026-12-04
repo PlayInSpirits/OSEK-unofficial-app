@@ -7,7 +7,8 @@ if [[ ! $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
     echo 'Invalid app version' >&2
     exit 1
 fi
-tag="OSEK-Linux-v$version"
+tag="OSEK-v${version%.0}"
+archive="OSEK-Linux-v$version-x86_64.tar.gz"
 if [[ ${GITHUB_REF_TYPE:-} == tag && ${GITHUB_REF_NAME:-} != "$tag" ]]; then
     echo 'Release tag must match web/version.txt' >&2
     exit 1
@@ -26,4 +27,4 @@ for relative in ('numpy', 'share/icons', 'share/themes'):
     if (internal / relative).exists():
         raise SystemExit(f'Unexpected bundled resource: {relative}')
 PY
-tar --dereference --hard-dereference -C dist -czf "dist/$tag-x86_64.tar.gz" OSEK-Linux
+tar --dereference --hard-dereference -C dist -czf "dist/$archive" OSEK-Linux

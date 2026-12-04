@@ -906,6 +906,20 @@ body:is([data-theme=cobalt],[data-theme=cream],[data-theme=pine],[data-theme=plu
   content:""; position:absolute; z-index:-1; inset:0; background:linear-gradient(90deg,var(--desk-hero),transparent 78%),url("study-banner.png") center/cover;
   filter:hue-rotate(var(--desk-art));
 }
+body[data-theme=graphite] .study-hero {
+  background: var(--desk-panel);
+  color: var(--desk-ink);
+}
+body[data-theme=graphite] .study-hero::before {
+  inset: 0 0 0 65%;
+  background: url("study-banner-graphite.png") right bottom / contain no-repeat;
+  filter: none;
+}
+body[data-theme=graphite] .study-hero h1 {
+  max-width: 65%;
+  overflow-wrap: anywhere;
+}
+body[data-theme=graphite] .study-hero p { color: var(--desk-dim); }
 body:is([data-theme=cobalt],[data-theme=cream],[data-theme=pine],[data-theme=plum],[data-theme=graphite]) :is(.app progress,.update-dialog progress)::-webkit-progress-bar {background:var(--desk-tint);}
 body:is([data-theme=cobalt],[data-theme=cream],[data-theme=pine],[data-theme=plum],[data-theme=graphite]) :is(.app progress:not(.document-meter),.update-dialog progress)::-webkit-progress-value {background:linear-gradient(90deg,var(--desk-main),var(--desk-hot));}
 body:is([data-theme=cobalt],[data-theme=cream],[data-theme=pine],[data-theme=plum],[data-theme=graphite]) {scrollbar-color:var(--desk-border) transparent;}
