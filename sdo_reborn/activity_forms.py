@@ -1,8 +1,8 @@
 """Study forms backed by the current Moodle session."""
 
 import json
-from copy import copy
 import re
+from copy import copy
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 from uuid import uuid4
@@ -11,7 +11,6 @@ from bs4 import BeautifulSoup
 from requests_toolbelt.multipart.encoder import MultipartEncoder
 
 from .client import SDOError, safe_url
-
 
 UPLOAD_MODULES = {"assign", "assignauto", "assignpractice"}
 FORM_TARGETS = {f"/mod/{module}/view.php" for module in UPLOAD_MODULES}
@@ -83,7 +82,10 @@ class ActivityForms:
             path = urlparse(action).path
             if path not in FORM_TARGETS or form.get("method", "").lower() != "post":
                 continue
-            action = safe_url(action)
+            try:
+                action = safe_url(action)
+            except SDOError:
+                continue
             if path == "/mod/quiz/startattempt.php" and main.select_one("form input[name='_qf__mod_quiz_preflight_check_form']") and not form.select_one("input[name='_qf__mod_quiz_preflight_check_form']"):
                 continue
             buttons = []

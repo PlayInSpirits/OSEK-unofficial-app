@@ -40,6 +40,7 @@ const sectionTitles = {
   library: 'Вебинары',
   news: 'Новости',
   profile: 'Профиль',
+  contacts: 'Контакты колледжа',
   material: 'Учебный материал',
 };
 const programSections = new Set(['documents', 'schedule', 'grades', 'official']);
@@ -223,6 +224,7 @@ $('return-to-quiz').addEventListener('click', restoreQuiz);
 
 function showPage(page, program = '') {
   closeNavigation();
+  if (page !== 'resources') ++resourceVersion;
   logAction('tab', page);
   if (!['resources', 'reader', 'course'].includes(page)) sessionStorage.setItem('osek-page', page);
   if (page !== 'reader') {
@@ -235,7 +237,6 @@ function showPage(page, program = '') {
   document.querySelectorAll('.page').forEach(node => node.classList.toggle('hidden', node.id !== 'page-' + page));
   document.querySelectorAll('.nav').forEach(node => node.classList.toggle('active', node.dataset.page === page || page === 'course' && node.dataset.page === 'courses'));
   document.querySelector('main.content').scrollTop = 0;
-  animateIn($('page-' + page));
   if (page === 'curriculum') loadCurriculum(program || $('nav-program').value);
   if (page === 'messages' && !messagesLoaded) loadConversations();
   if (page === 'settings') loadAISettings().catch(() => { $('ai-settings-status').textContent = 'Не удалось прочитать настройки ИИ.'; });
@@ -308,14 +309,21 @@ async function showResource(section, title = '', url = '', program = '') {
     else if (section === 'library') renderLibrary(data);
     else appendBlocks(content, data.blocks);
   };
+  if (section === 'contacts') {
+    $('resource-program-label').classList.add('hidden');
+    $('resource-status').textContent = '';
+    content.replaceChildren();
+    renderCollegeContacts();
+    return;
+  }
   let cached;
-  content.replaceChildren();
   $('resource-status').textContent = serverLoading;
   const needsProgram = programSections.has(section);
   const selector = $('resource-program');
   $('resource-program-label').classList.toggle('hidden', !needsProgram);
   try {
     if (needsProgram && !selector.options.length) {
+      content.replaceChildren();
       await fillPrograms(selector);
       if (version !== resourceVersion) return;
     }
@@ -326,6 +334,8 @@ async function showResource(section, title = '', url = '', program = '') {
     if (cached) {
       paint(cached);
       $('resource-status').textContent = 'Обновляю данные…';
+    } else {
+      content.replaceChildren();
     }
     const api = window.pywebview.api;
     const result = section === 'library'
@@ -1139,6 +1149,37 @@ function renderWebinars(data) {
   renderItems(list, items, 'event');
 }
 
+function contactList(contacts) {
+  const list = element('ul', 'contact-list');
+  for (const contact of contacts) {
+    const row = element('li');
+    if (contact.url) {
+      const link = element('a', 'text-link', contact.label);
+      link.href = contact.url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      row.append(link);
+    } else row.textContent = contact.label;
+    list.append(row);
+  }
+  return list;
+}
+
+function renderCollegeContacts() {
+  const parent = $('resource-content');
+  const grid = element('div', 'college-contact-grid');
+  for (const contact of COLLEGE_CONTACTS) {
+    const card = element('article', 'panel resource-block');
+    card.append(element('h2', '', contact.title), contactList(contact.lines));
+    grid.append(card);
+  }
+  const sources = element('article', 'panel resource-block');
+  sources.append(element('h2', '', 'Официальные источники'),
+    element('p', 'muted', 'Контакты сверены 3 декабря 2026 года. Актуальные сведения и графики отделов — на сайтах колледжа.'),
+    contactList(COLLEGE_CONTACT_SOURCES));
+  parent.append(grid, sources);
+}
+
 function renderProfile(data) {
   const panel = element('article', 'panel resource-block');
   const header = element('div', 'profile-heading');
@@ -1160,6 +1201,9 @@ function renderProfile(data) {
     for (const program of data.programs) programs.append(element('li', '', program.label));
     panel.append(element('h3', '', 'Учебные программы'), programs);
   }
+  const author = element('section', 'author-contacts');
+  author.append(element('h3', '', 'Связаться с автором приложения:'), contactList(AUTHOR_CONTACTS));
+  panel.append(author);
   $('resource-content').append(panel);
 }
 function renderItems(parent, items, kind, follow = (url, title) => openMaterial(url, title)) {
@@ -1283,9 +1327,94 @@ async function renderHomePrograms() {
   }
 }
 
+const studentCardSeen = new Set();
+
+function openStudentCardDialog(notice, automatic = false) {
+  const key = `${accountVersion}:${notice.program}`;
+  if (document.querySelector('.student-card-dialog[open]')) return;
+  if (automatic && (studentCardSeen.has(key) || quizSession || parkedQuiz || submittingQuiz)) return;
+  studentCardSeen.add(key);
+  const account = accountVersion;
+  const dialog = element('dialog', 'student-card-dialog');
+  const heading = element('h2', '', notice.title);
+  heading.id = 'student-card-heading';
+  heading.tabIndex = -1;
+  dialog.setAttribute('aria-labelledby', heading.id);
+  const error = element('p', 'student-card-error');
+  error.setAttribute('role', 'alert');
+  const actions = element('div', 'student-card-actions');
+  const later = element('button', 'secondary', 'Позже');
+  const sign = element('button', 'primary', 'Подписать');
+  later.type = sign.type = 'button';
+  later.addEventListener('click', () => dialog.close());
+  let pending = false;
+  dialog.addEventListener('cancel', event => { if (pending) event.preventDefault(); });
+  dialog.addEventListener('close', () => dialog.remove(), {once: true});
+  sign.addEventListener('click', async () => {
+    if (pending) return;
+    if (account !== accountVersion) { dialog.close(); return; }
+    pending = true;
+    sign.disabled = later.disabled = true;
+    error.textContent = '';
+    try {
+      const result = await window.pywebview.api.sign_student_card(notice.program);
+      if (!result.ok) throw Error(result.error);
+      dialog.close();
+      if (account !== accountVersion) return;
+      homePlanCache.delete(notice.program);
+      curriculumLoaded = '';
+      await loadHomePlan();
+      if (!$('page-curriculum').classList.contains('hidden')) await loadCurriculum(notice.program);
+    } catch (failure) {
+      error.textContent = failure.message || 'Не удалось подтвердить подпись в СДО.';
+    } finally {
+      pending = false;
+      sign.disabled = later.disabled = false;
+    }
+  });
+  actions.append(later, sign);
+  dialog.append(heading, element('p', 'student-card-message', notice.message), error, actions);
+  document.body.append(dialog);
+  dialog.showModal();
+  heading.focus({preventScroll: true});
+  dialog.scrollTop = 0;
+}
+
+function studentCardBanner(notice) {
+  const banner = element('article', 'student-card-notice');
+  const button = element('button', 'primary', 'Открыть и подписать');
+  button.type = 'button';
+  button.addEventListener('click', () => openStudentCardDialog(notice));
+  banner.append(element('strong', '', notice.title), button);
+  return banner;
+}
+
+function startProgramButton(item) {
+  const button = element('button', 'primary', 'Начать обучение');
+  button.type = 'button';
+  button.addEventListener('click', async () => {
+    button.disabled = true;
+    try {
+      const result = await window.pywebview.api.start_program(item.start_program);
+      if (!result.ok) throw Error(result.error);
+      homePlanCache.delete(item.start_program);
+      curriculumLoaded = '';
+      await loadHomePlan();
+      if (!$('page-curriculum').classList.contains('hidden')) await loadCurriculum(item.start_program);
+    } catch (error) {
+      showMessage(error.message);
+    } finally {
+      button.disabled = false;
+    }
+  });
+  return button;
+}
+
 function paintHomePlan(plan, items) {
   plan.replaceChildren();
   for (const item of items) {
+    if (item.student_card) { plan.append(studentCardBanner(item.student_card)); continue; }
+    if (item.start_program) { plan.append(startProgramButton(item)); continue; }
     const row = element('div', 'home-plan-row');
     row.append(internalLink(item.title, () => openCurriculumCourse(item)));
     const details = [item.hours, item.control].filter(Boolean);
@@ -1313,6 +1442,8 @@ async function loadHomePlan() {
     if (!result.ok) throw Error(result.error);
     if (!cached || JSON.stringify(cached) !== JSON.stringify(result.items)) paintHomePlan(plan, result.items);
     homePlanCache.set(program, result.items);
+    const notice = result.items.find(item => item.student_card)?.student_card;
+    if (notice) openStudentCardDialog(notice, true);
     scheduleHomeCache();
   } catch (error) {
     if (version !== planVersion) return;
@@ -1556,6 +1687,8 @@ async function loadCurriculum(selectedProgram = '') {
   curriculumLoaded = program;
   list.replaceChildren();
   for (const item of result.items) {
+    if (item.student_card) { list.append(studentCardBanner(item.student_card)); continue; }
+    if (item.start_program) { list.append(startProgramButton(item)); continue; }
     const card = element('article', 'course-card curriculum-card');
     const mark = item.teacher_avatar
       ? teacherPhoto(item.teacher_avatar, 'course-mark teacher-avatar')
@@ -1575,6 +1708,7 @@ async function loadCurriculum(selectedProgram = '') {
 }
 async function signedIn(result) {
   const account = ++accountVersion;
+  document.querySelector('.student-card-dialog[open]')?.close();
   const cache = await window.pywebview.api.load_home_cache?.().catch(() => ({})) || {};
   if (account !== accountVersion) return;
   homeCacheOwner = result.username;
@@ -1594,7 +1728,6 @@ async function signedIn(result) {
   $('client-caption').classList.remove('hidden');
   $('login').classList.add('hidden'); $('app').classList.remove('hidden');
   $('password').value = '';
-  refreshUpdateDisplay().catch(() => {});
   renderHomePrograms();
   render();
   loadMiniDay(selectedDay);
@@ -1650,102 +1783,96 @@ async function init() {
   const result = await window.pywebview.api.bootstrap();
   $('username').value = result.username || '';
   if (result.saved) {
-    checkUpdateOnSignIn();
     $('resume-state').classList.remove('hidden'); $('login-form').classList.add('hidden');
     const resumed = await window.pywebview.api.resume();
     $('resume-state').classList.add('hidden'); $('login-form').classList.remove('hidden');
     if (resumed.ok) await signedIn(resumed);
     else $('login-status').textContent = resumed.error || 'Не удалось войти автоматически';
   }
-  $('autostart').checked = !!settings.autostart;
   $('notification-sounds').checked = settings.sounds !== false;
   $('log-path').textContent = await window.pywebview.api.get_log_path();
 }
 
-const updateDialog = $('update-dialog');
+const updateStatus = $('settings-update-status');
+const retryUpdate = $('check-for-update');
+const installUpdate = $('install-update');
 let updateBusy = false;
-let updateRetryAfter = 0;
 
-function checkUpdateOnSignIn() {
-  window.pywebview.api.refresh_update().then(refreshUpdateDisplay)
-    .catch(() => logAction('ui_error', 'release_status_failed'));
-}
-
-function paintUpdateProgress(progress) {
-  for (const id of ['settings-update-progress', 'dialog-update-progress']) {
-    const bar = $(id);
-    bar.classList.toggle('hidden', !progress);
-    if (progress) bar.value = progress.phase === 'restart' ? 100 : Math.floor(100 * progress.received / progress.total);
-  }
-}
-
-async function refreshUpdateDisplay() {
-  if (updateBusy || Date.now() < updateRetryAfter) return;
-  const result = await window.pywebview.api.check_for_update();
-  if (updateBusy || Date.now() < updateRetryAfter) return;
-  const version = result.version ? 'v0.' + result.version : '';
-  $('settings-update-status').textContent = result.failure || (version
-    ? (result.automatic ? 'Доступна версия ' + version : 'Автоустановка недоступна для этой сборки.')
-    : result.ok ? 'Установлена актуальная версия.' : 'Проверяю наличие обновлений…');
-  if (!$('app').classList.contains('hidden') && version && result.automatic && !result.failure) {
-    $('update-release-name').textContent = result.name || version;
-    await installAvailableUpdate();
-  } else if (!version && result.ok && updateDialog.open) {
-    updateDialog.close();
-  }
+function paintUpdate(result) {
+  const quizActive = Boolean(quizSession || parkedQuiz || submittingQuiz);
+  installUpdate.classList.toggle('hidden', !result.ready);
+  installUpdate.disabled = quizActive || updateBusy;
+  retryUpdate.disabled = Boolean(result.working || updateBusy);
+  updateStatus.textContent = result.error || (result.working ? 'Проверяю и скачиваю обновление…'
+    : result.ready ? (quizActive ? 'Обновление скачано. Завершите тест, чтобы установить его.'
+        : 'Версия v' + result.version + ' скачана и проверена.')
+    : 'Доступных обновлений нет.');
 }
 
 async function showReleaseStatus() {
   const api = window.pywebview.api;
   $('app-version').textContent = await api.app_version();
-  const refresh = () => refreshUpdateDisplay().catch(() => logAction('ui_error', 'release_status_failed'));
-  refresh();
-  window.setInterval(refresh, 5000);
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') refresh();
-  });
+  const refresh = async () => {
+    if (!updateBusy) paintUpdate(await api.check_for_update());
+  };
+  await refresh();
+  window.setInterval(() => refresh().catch(() => {}), 2000);
 }
 
-updateDialog.addEventListener('cancel', event => event.preventDefault());
-
-async function installAvailableUpdate() {
-  if (updateBusy) return;
+retryUpdate.addEventListener('click', async () => {
   updateBusy = true;
-  const status = text => {
-    $('settings-update-status').textContent = text;
-    $('update-dialog-status').textContent = text;
-  };
-  status('Скачиваю новую версию. Приложение перезапустится автоматически.');
-  if (!updateDialog.open) updateDialog.showModal();
+  paintUpdate({working: true});
   try {
-    const api = window.pywebview.api;
-    const result = await api.install_update();
-    if (!result.ok) throw Error(result.error);
-    for (;;) {
-      const progress = await api.update_progress();
-      if (progress.phase === 'error') throw Error(progress.error);
-      if (progress.phase !== 'idle') {
-        paintUpdateProgress(progress);
-        if (progress.phase === 'restart') {
-          status('Обновление скачано. Устанавливаю и перезапускаю приложение…');
-          return;
-        }
-        const percent = Math.floor(100 * progress.received / progress.total);
-        status(percent >= 100 ? 'Проверяю и распаковываю обновление…' : 'Скачиваю обновление · ' + percent + '%');
-      }
-      await new Promise(resolve => setTimeout(resolve, 240));
-    }
-  } catch (error) {
-    updateRetryAfter = Date.now() + 30_000;
+    const result = await window.pywebview.api.refresh_update();
     updateBusy = false;
-    paintUpdateProgress(null);
-    status((error.message || 'Не удалось установить обновление.') + ' Повторю автоматически через 30 секунд.');
+    paintUpdate(result);
+  } catch {
+    updateBusy = false;
+    paintUpdate({error: 'Не удалось проверить обновления. Повторите попытку.'});
   }
+});
+
+installUpdate.addEventListener('click', async () => {
+  if (quizSession || parkedQuiz || submittingQuiz || updateBusy) return;
+  updateBusy = true;
+  installUpdate.disabled = retryUpdate.disabled = true;
+  updateStatus.textContent = 'Готовлю обновление. Приложение закроется и откроется заново.';
+  let status;
+  try {
+    const result = await window.pywebview.api.install_update();
+    status = result.ok ? {working: true} : {ready: true, error: result.error};
+  } catch {
+    status = {ready: true, error: 'Не удалось установить обновление. Повторите попытку.'};
+  } finally {
+    updateBusy = false;
+    paintUpdate(status);
+  }
+});
+
+function fitNavigation(group) {
+  const menu = group.querySelector('.nav-popover');
+  menu.style.setProperty('--popover-shift', '0px');
+  const rect = menu.getBoundingClientRect();
+  const width = document.documentElement.clientWidth;
+  const shift = Math.max(8 - rect.left, Math.min(0, width - 8 - rect.right));
+  menu.style.setProperty('--popover-shift', shift + 'px');
+  menu.style.setProperty('--popover-max-height', Math.max(0, window.innerHeight - rect.top - 8) + 'px');
 }
 
 for (const group of navGroups) {
-  group.querySelector('summary').addEventListener('click', () => closeNavigation(group));
+  group.querySelector('summary').addEventListener('click', event => {
+    event.preventDefault();
+    if (document.activeElement instanceof HTMLSelectElement) document.activeElement.blur();
+    closeNavigation(group);
+    group.open = !group.open;
+    if (group.open) fitNavigation(group);
+  });
 }
+window.addEventListener('resize', () => {
+  for (const group of navGroups) {
+    if (group.open) fitNavigation(group);
+  }
+});
 document.addEventListener('click', event => {
   if (!event.target.closest('.nav-group')) closeNavigation();
 });
@@ -1834,11 +1961,30 @@ $('reader-back').addEventListener('click', () => {
 });
 $('login-form').addEventListener('submit', async event => {
   event.preventDefault();
-  $('login-status').textContent = 'Подключаюсь к sdo.i-spo.ru';
-  checkUpdateOnSignIn();
-  const result = await window.pywebview.api.login($('username').value, $('password').value);
-  if (result.ok) { $('login-status').textContent = ''; await signedIn(result); }
-  else $('login-status').textContent = result.error || 'Не удалось войти';
+  const submit = event.currentTarget.querySelector('button[type="submit"]');
+  if (submit.disabled) return;
+  const status = $('login-status');
+  const login = window.pywebview?.api?.login;
+  if (!login) {
+    status.textContent = 'Не удалось подключить интерфейс входа. Перезапустите приложение.';
+    return;
+  }
+  submit.disabled = true;
+  status.textContent = 'Подключаюсь к sdo.i-spo.ru';
+  try {
+    const result = await login($('username').value, $('password').value);
+    if (!result.ok) {
+      status.textContent = result.error || 'Не удалось войти';
+      return;
+    }
+    await signedIn(result);
+    status.textContent = '';
+  } catch {
+    status.textContent = 'Не удалось войти. Попробуйте ещё раз.';
+    logAction('ui_error', 'login_failed');
+  } finally {
+    submit.disabled = false;
+  }
 });
 $('logout').addEventListener('click', async () => {
   quizSession = parkedQuiz = quickReturn = null;
@@ -1860,6 +2006,7 @@ $('logout').addEventListener('click', async () => {
   ++conversationListVersion;
   ++curriculumVersion;
   ++accountVersion;
+  document.querySelector('.student-card-dialog[open]')?.close();
   ++progressVersion;
   ++planVersion;
   progressObserver.disconnect();
@@ -1895,15 +2042,11 @@ $('logout').addEventListener('click', async () => {
   $('username').value = '';
   $('password').value = '';
 });
-function syncAISettings() {
-  $('ai-url-label').classList.toggle('hidden', $('ai-provider').value !== 'relay');
-}
 async function loadAISettings() {
   const config = await window.pywebview.api.study_ai_settings();
   paintAIProfiles($('ai-saved-profiles'), config.profiles, config.active);
   $('ai-clear').disabled = !config.active;
   $('ai-clear-all').disabled = !config.profiles.length;
-  syncAISettings();
 }
 function paintAIProfiles(select, profiles, active) {
   const placeholder = element('option', '', profiles.length ? 'Выберите подключение' : 'Нет сохранённых ключей');
@@ -1930,13 +2073,12 @@ async function changeAISettings(operation, success) {
 }
 const manageAIProfiles = (action, success) => changeAISettings(() =>
   window.pywebview.api.manage_study_ai_keys(action, $('ai-saved-profiles').value), success);
-$('ai-provider').addEventListener('change', syncAISettings);
 $('ai-saved-profiles').addEventListener('change', () => manageAIProfiles('select', 'Ключ переключён.'));
 $('ai-settings').addEventListener('submit', event => {
   event.preventDefault();
   changeAISettings(async () => {
     const result = await window.pywebview.api.save_study_ai_settings(
-      $('ai-provider').value, $('ai-url').value, $('ai-key').value, $('ai-name').value);
+      $('ai-key').value, $('ai-name').value);
     if (result.ok) {
       $('ai-key').value = '';
       $('ai-name').value = '';
@@ -1952,12 +2094,12 @@ $('ai-clear-all').addEventListener('click', () => {
 });
 
 function applyAppearance(theme) {
-  const safe = ['night', 'cobalt', 'cream', 'pine', 'plum'].includes(theme) ? theme : 'night';
+  const safe = ['graphite', 'night', 'cobalt', 'cream', 'pine', 'plum'].includes(theme) ? theme : 'graphite';
   document.body.dataset.theme = safe;
   document.body.classList.toggle('light', safe === 'cobalt' || safe === 'cream');
   $('theme-options').querySelector('input[value="' + safe + '"]').checked = true;
 }
-let savedAppearance = 'night';
+let savedAppearance = 'graphite';
 $('theme-options').addEventListener('change', async (event) => {
   const target = event.target;
   const panel = $('theme-options');
@@ -1978,7 +2120,6 @@ $('theme-options').addEventListener('change', async (event) => {
     inputs.forEach(input => { input.disabled = false; });
   }
 });
-$('autostart').addEventListener('change', async event => { const result = await window.pywebview.api.set_autostart(event.target.checked); if (!result.ok) { event.target.checked = !event.target.checked; showMessage(result.error); } });
 window.setWindowMaximized = maximized => {
   const button = $('window-maximize');
   const label = maximized ? 'Восстановить размер' : 'Развернуть';
@@ -1987,14 +2128,17 @@ window.setWindowMaximized = maximized => {
   button.setAttribute('aria-label', label);
 };
 function windowCommand(command) {
-  if (command === 'close' && updateDialog.open) return;
   window.pywebview?.api?.window_command(command);
 }
 for (const [id, command] of [['window-minimize', 'minimize'], ['window-maximize', 'toggle_maximize'], ['window-close', 'close']]) {
   $(id).addEventListener('click', () => windowCommand(command));
 }
-for (const region of document.querySelectorAll('.pywebview-drag-region')) {
-  region.addEventListener('dblclick', () => windowCommand('toggle_maximize'));
+for (const region of document.querySelectorAll('.login-drag, .app-header')) {
+  region.addEventListener('dblclick', event => {
+    if (!event.target.closest('button, summary, a, input, select, textarea, .nav-popover')) {
+      windowCommand('toggle_maximize');
+    }
+  });
 }
 window.addEventListener('pywebviewready', init);
 window.addEventListener('error', event => logAction('ui_error', event.message || 'unknown'));

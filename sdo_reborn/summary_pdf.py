@@ -10,13 +10,29 @@ from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import cm
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
-from reportlab.platypus import BaseDocTemplate, Frame, PageBreak, PageTemplate, Paragraph
+from reportlab.platypus import (
+    BaseDocTemplate,
+    Frame,
+    PageBreak,
+    PageTemplate,
+    Paragraph,
+)
 
 
 @lru_cache(maxsize=4)
 def summary_pdf(title, text, warning=""):
-    fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
-    for name, filename in (("SummaryArial", "arial.ttf"), ("SummaryArialBold", "arialbd.ttf")):
+    if os.name == "nt":
+        fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+        regular, bold = "arial.ttf", "arialbd.ttf"
+    else:
+        fonts = next(
+            (path for path in (Path("/usr/share/fonts/liberation"), Path("/usr/share/fonts/truetype/liberation2"),
+                               Path("/usr/share/fonts/truetype/liberation"))
+             if (path / "LiberationSans-Regular.ttf").is_file()),
+            Path("/usr/share/fonts/liberation"),
+        )
+        regular, bold = "LiberationSans-Regular.ttf", "LiberationSans-Bold.ttf"
+    for name, filename in (("SummaryArial", regular), ("SummaryArialBold", bold)):
         if name not in pdfmetrics.getRegisteredFontNames():
             pdfmetrics.registerFont(TTFont(name, str(fonts / filename)))
     pdfmetrics.registerFontFamily("SummaryArial", normal="SummaryArial", bold="SummaryArialBold")

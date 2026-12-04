@@ -1,7 +1,11 @@
 """Read authenticated files and render PDF pages without browser navigation."""
 
 import base64
+import hashlib
 import io
+import os
+import subprocess
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import pypdfium2
@@ -9,7 +13,9 @@ from PIL import Image, UnidentifiedImageError
 from requests import RequestException
 
 from .client import SDOError, safe_url
+from .diagnostic_log import logger
 from .library import LIBRARY_HOST, public_request, public_url
+from .platforms import native
 
 
 def data_url(content, mime):
@@ -59,7 +65,8 @@ class StudentFiles:
     def _load_pdf(self, url):
         parsed = urlparse(url)
         is_public = parsed.hostname == LIBRARY_HOST
-        url = public_url(url) if is_public else safe_url(url)
+        url = (public_url(url) if is_public else safe_url(url)).split("#", 1)[0]
+        parsed = urlparse(url)
         if is_public and not (parsed.path.startswith("/pluginfile.php/") and parsed.path.lower().endswith(".pdf")):
             raise SDOError("Ссылка не является презентацией библиотеки")
         if parsed.path not in {"/report/studybook/getpdf.php", "/mod/gbooks/view.php"} and not (
@@ -68,54 +75,54 @@ class StudentFiles:
             raise SDOError("Адрес PDF не поддерживается")
         if parsed.path == "/mod/gbooks/view.php" and "pdf" not in parse_qs(parsed.query):
             raise SDOError("СДО не указала PDF книги")
-        if self.pdf_url != url:
-            limit = 35 * 1024 * 1024
-            if is_public:
-                with public_request("GET", url, stream=True) as response:
-                    buffer = bytearray()
-                    try:
-                        for part in response.iter_content(chunk_size=65536):
-                            if len(buffer) + len(part) > limit:
-                                raise SDOError("PDF библиотеки превышает предел просмотра")
-                            buffer.extend(part)
-                    except RequestException:
-                        raise SDOError("Загрузка презентации прервалась") from None
-                content = bytes(buffer)
-            else:
-                content = self._download(url, limit)
+        account = "library" if is_public else self.client.username
+        if not account:
+            raise SDOError("Войдите в СДО, чтобы открыть PDF")
+        cache_key = hashlib.sha256(f"{is_public}\0{account}\0{url}".encode()).hexdigest()
+        if self.pdf_url == cache_key:
+            return
+
+        cache = ((Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "OSEK" / "pdf") if os.name == "nt"
+                 else Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "osek-linux" / "pdf")
+        try:
+            content = native.run("read-pdf", cache, cache_key)
+        except (OSError, subprocess.SubprocessError) as error:
+            logger.warning("pdf_cache_read_failed type=%s", type(error).__name__)
+            content = b""
+        if not content:
+            content = self._download_pdf(url, is_public)
             if not content.startswith(b"%PDF-"):
                 raise SDOError("СДО вернула ответ без PDF")
-            self.pdf_url, self.pdf_data = url, content
+            try:
+                with pypdfium2.PdfDocument(content) as document:
+                    if not len(document):
+                        raise SDOError("PDF не содержит страниц")
+            except pypdfium2.PdfiumError:
+                raise SDOError("Не удалось прочитать PDF СДО") from None
+            try:
+                native.run("store-pdf", cache, cache_key, data=content)
+            except (OSError, subprocess.SubprocessError) as error:
+                logger.warning("pdf_cache_write_failed type=%s", type(error).__name__)
+        self.pdf_url, self.pdf_data = cache_key, content
+
+    def _download_pdf(self, url, is_public):
+        limit = 35 * 1024 * 1024
+        if not is_public:
+            return self._download(url, limit)
+        with public_request("GET", url, stream=True) as response:
+            buffer = bytearray()
+            try:
+                for part in response.iter_content(chunk_size=65536):
+                    if len(buffer) + len(part) > limit:
+                        raise SDOError("PDF библиотеки превышает предел просмотра")
+                    buffer.extend(part)
+            except RequestException:
+                raise SDOError("Загрузка презентации прервалась") from None
+        return bytes(buffer)
 
     def pdf_document(self, url):
         self._load_pdf(url)
         return self.pdf_data
-
-    def pdf_text(self, url):
-        self._load_pdf(url)
-        parts = []
-        size = 0
-        try:
-            with pypdfium2.PdfDocument(self.pdf_data) as document:
-                for index, page in enumerate(document, 1):
-                    try:
-                        layer = page.get_textpage()
-                        try:
-                            content = layer.get_text_bounded().strip()
-                        finally:
-                            layer.close()
-                    finally:
-                        page.close()
-                    if content:
-                        size += len(content)
-                        if size > 600000:
-                            raise SDOError("В PDF слишком много текста для одной выжимки.")
-                        parts.append(f"[Страница {index}]\n{content}")
-        except pypdfium2.PdfiumError:
-            raise SDOError("Не удалось извлечь текст PDF.") from None
-        if not parts:
-            raise SDOError("В PDF нет текстового слоя. Для сканов нужно распознавание.")
-        return "\n\n".join(parts)
 
     def pdf_page(self, url, index):
         return render_pdf_page(self.pdf_document(url), index)

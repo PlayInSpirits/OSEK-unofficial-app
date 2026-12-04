@@ -11,8 +11,12 @@ from html.parser import HTMLParser
 from http.cookiejar import CookieJar
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlparse
-from urllib.request import HTTPCookieProcessor, HTTPRedirectHandler, Request, build_opener
-
+from urllib.request import (
+    HTTPCookieProcessor,
+    HTTPRedirectHandler,
+    Request,
+    build_opener,
+)
 
 BASE = "https://sdo.i-spo.ru"
 USER_AGENT = "CollegeSDODesktop-Diagnostics/0.1 (student client; read-only check)"

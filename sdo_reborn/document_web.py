@@ -1,17 +1,16 @@
 """Find exact matches in public search results for a sample of a document."""
 
+import ipaddress
+import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from threading import Lock
-import ipaddress
 from urllib.parse import quote, urlsplit
-import webbrowser
 
 import requests
 from bs4 import BeautifulSoup
 
-from .document_check import DocumentError, WORDS
-
+from .document_check import WORDS, DocumentError
 
 GROUPS = {"general": ("plumb", "wiki"), "academic": ("doaj", "wiki")}
 USER_AGENT = "OSEK-Remastered (https://github.com/PlayInSpirits/OSEK-unofficial-app)"

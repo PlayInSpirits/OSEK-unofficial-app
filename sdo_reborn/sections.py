@@ -10,10 +10,9 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
 from bs4 import BeautifulSoup
 from bs4.element import NavigableString
 
-from .activity_forms import ActivityForms, UPLOAD_MODULES
+from .activity_forms import UPLOAD_MODULES, ActivityForms
 from .client import SDOError, parse_events, safe_url
 from .library import LIBRARY_HOST, WebinarLibrary, public_url
-
 
 PROGRAM_ACTIONS = {
     "documents": "docs",
@@ -76,13 +75,13 @@ def quiz_result_details(soup, history):
     headers = [cell.get_text(" ", strip=True).casefold() for cell in rows[0].find_all(["td", "th"], recursive=False)] if rows else []
     number = r"(\d+(?:[.,]\d+)?)"
     ratio = rf"{number}\s*(?:/|из)\s*{number}"
-    threshold = re.search(r"Проходная оценка\s*:\s*" + ratio, text, re.I)
-    grade = re.search(r"(?:Высшая оценка|Итоговая оценка|Ваша оценка)\s*:\s*" + ratio, text, re.I)
+    threshold = re.search(r"Проходная оценка\s*:\s*" + ratio, text, re.IGNORECASE)
+    grade = re.search(r"(?:Высшая оценка|Итоговая оценка|Ваша оценка)\s*:\s*" + ratio, text, re.IGNORECASE)
     value = lambda raw: Decimal(raw.replace(",", "."))
     if grade:
         earned, maximum = map(value, grade.groups())
     else:
-        column = next((i for i, label in enumerate(headers) if re.match(r"Оценка\s*(?:/|из)", label, re.I)), None)
+        column = next((i for i, label in enumerate(headers) if re.match(r"Оценка\s*(?:/|из)", label, re.IGNORECASE)), None)
         maximum_match = re.search(number, headers[column]) if column is not None else None
         marks = []
         if maximum_match:
@@ -92,7 +91,7 @@ def quiz_result_details(soup, history):
                     mark = re.fullmatch(number, cells[column].get_text(strip=True))
                     if mark:
                         marks.append(value(mark[1]))
-        if not marks or (len(marks) != 1 and not re.search(r"Метод оценивания\s*:\s*Высшая оценка", text, re.I)):
+        if not marks or (len(marks) != 1 and not re.search(r"Метод оценивания\s*:\s*Высшая оценка", text, re.IGNORECASE)):
             return []
         earned, maximum = max(marks), value(maximum_match[1])
     fmt = lambda n: f"{n:.2f}".replace(".", ",")
@@ -103,12 +102,12 @@ def quiz_result_details(soup, history):
             passed = earned * scale >= required * maximum
             facts.append("Тест: сдан" if passed else "Тест: не сдан")
             if not passed:
-                limit = re.search(r"(?:Разрешено попыток|Попыток разрешено|Количество попыток)\s*:\s*(\d+|не ограничено|неограниченно)", text, re.I)
+                limit = re.search(r"(?:Разрешено попыток|Попыток разрешено|Количество попыток)\s*:\s*(\d+|не ограничено|неограниченно)", text, re.IGNORECASE)
                 state_column = headers.index("состояние") if "состояние" in headers else None
                 completed = 0
                 for row in rows[1:] if state_column is not None else []:
                     cells = row.find_all(["td", "th"], recursive=False)
-                    if len(cells) > state_column and re.match(r"Заверш", cells[state_column].get_text(strip=True), re.I):
+                    if len(cells) > state_column and re.match(r"Заверш", cells[state_column].get_text(strip=True), re.IGNORECASE):
                         completed += 1
                 if completed:
                     facts.append(f"Попыток: {completed}" + (f" из {limit[1]}" if limit else " · лимит не указан"))
@@ -133,7 +132,7 @@ def project_content(node, base):
         return str(node) if type(node) is NavigableString else ""
     if (node.name in IGNORED_TAGS or node.has_attr("hidden")
             or node.get("aria-hidden") == "true"
-            or re.search(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b", node.get("style", ""), re.I)):
+            or re.search(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b", node.get("style", ""), re.IGNORECASE)):
         return ""
     classes = set(node.get("class", []))
     if {"sr-only", "accesshide", "course-content"}.intersection(classes):
@@ -218,6 +217,31 @@ class StudentSections:
         self.meeting_subscriptions = {}
         self.forms = ActivityForms(client)
         self.library = WebinarLibrary(client, project_content)
+
+    def start_program(self, program):
+        if not any(item["id"] == program for item in self.programs()):
+            raise SDOError("Учебная программа не найдена")
+        self.client.start_program(program)
+        self._curriculum.pop(program, None)
+        self.home = None
+        self._programs = None
+
+    def sign_student_card(self, program):
+        if not any(item["id"] == program for item in self.programs()):
+            raise SDOError("Учебная программа не найдена")
+        self.client.sign_student_card(program)
+        self._curriculum.pop(program, None)
+        self.home = None
+        self._programs = None
+
+    def validate_activity_attachments(self, token, count=0):
+        limit = self.forms.upload_limit(token)
+        if limit is not None:
+            if limit <= 0:
+                raise SDOError("Все места для вложений заняты")
+            if count > limit:
+                raise SDOError(f"Можно выбрать не больше {limit} файлов")
+        return limit
 
     def curriculum(self, program):
         cached = self._curriculum.get(program)

@@ -2,35 +2,50 @@
 
 from __future__ import annotations
 
-import os
-import json
 import hashlib
-import tempfile
+import json
+import logging
+import os
 import sys
+import tempfile
 import threading
 import time
-from pathlib import Path
 from contextlib import contextmanager
+from pathlib import Path
 
-import keyring
 import webview
+from keyring.errors import PasswordDeleteError
 from PIL import Image
 
 from .client import SDOClient, SDOError
-from .study_ai import StudyAI
-from .diagnostic_log import logger, setup_logging, LOG_DIR, LOG_FILE
-from .sections import StudentSections
-from .documents import StudentFiles
+from .diagnostic_log import LOG_DIR, LOG_FILE, setup_logging
 from .document_check import DocumentError, read_document
 from .document_web import GROUPS, check_online, open_check_link
-from .updates import acknowledge_restart, check_release, stage_update, RELEASE_INTERVAL, UPDATE_FAILURE, UpdateError
+from .documents import StudentFiles
+from .platforms.media import configure_media
+from .platforms.native import application_executable
+from .sections import StudentSections
+from .study_ai import StudyAI
+from .updates import (
+    check_release,
+    confirm_update_started,
+    download_release,
+    install_release,
+    update_error,
+)
 
-
+logger = logging.getLogger("osek")
 SERVICE = "SDO-Reborn"
+if os.name == "nt":
+    from keyring.backends.Windows import WinVaultKeyring as CredentialKeyring
+else:
+    from keyring.backends.SecretService import Keyring as CredentialKeyring
+credential_store = CredentialKeyring()
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 MUTED_NOTIFICATIONS = LOG_DIR / "notifications-muted"
 APPEARANCE_FILE = LOG_DIR / "appearance.txt"
-APPEARANCES = {"night", "cobalt", "cream", "pine", "plum"}
+DEFAULT_APPEARANCE = "graphite"
+APPEARANCES = {DEFAULT_APPEARANCE, "night", "cobalt", "cream", "pine", "plum"}
 
 
 def resource_path(name: str) -> Path:
@@ -38,13 +53,6 @@ def resource_path(name: str) -> Path:
         return Path(sys.executable).parent / name
     root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent.parent))
     return root / name
-
-
-def application_executable() -> Path:
-    executable = Path(sys.executable)
-    if getattr(sys, "frozen", None) == "windows_exe" and executable.parent.name == "_internal":
-        return executable.parent.parent / "ОСЭК-Remastered.exe"
-    return executable
 
 
 def icon_image() -> Image.Image:
@@ -87,13 +95,13 @@ class Bridge:
     PUBLIC_METHODS = (
         "study_ai", "study_pdf_topics", "study_summary_page", "save_study_summary_pdf",
         "study_ai_settings", "save_study_ai_settings", "manage_study_ai_keys",
-        "bootstrap", "resume", "login", "refresh", "dashboard_panel", "load_home_cache", "save_home_cache", "topics", "curriculum",
+        "bootstrap", "resume", "login", "refresh", "dashboard_panel", "load_home_cache", "save_home_cache", "topics", "curriculum", "start_program", "sign_student_card",
         "programs", "student_section", "course_image", "pdf_page", "log_event",
         "get_log_path", "conversations", "conversation_messages", "send_message",
         "search_people", "send_to_user", "mark_conversation_read", "mark_notification_read",
         "recordings", "activity_pick", "activity_submit", "app_version", "check_for_update",
         "logout", "settings", "set_autostart", "set_notification_sounds", "course_progress",
-        "window_command", "refresh_update", "install_update", "update_progress",
+        "window_command", "refresh_update", "install_update",
         "document_pick", "document_check", "document_check_progress", "document_open_link", "set_appearance",
         "set_meeting_subscription",
     )
@@ -117,20 +125,26 @@ class Bridge:
         self._quitting = False
         self._maximized = False
         self._stop = threading.Event()
-        self._installed_version = int(resource_path("web/version.txt").read_text(encoding="ascii").strip())
+        self._installed_version = resource_path("web/version.txt").read_text(encoding="ascii").strip()
         self._release_status = {"ok": False}
         self._release_check_lock = threading.Lock()
-        self._install_lock = threading.Lock()
-        self._update_progress = {"phase": "idle"}
         self._documents = {}
         self._document_check_lock = threading.Lock()
         self._document_progress = {"completed": 0, "total": 0}
 
+    def bind_window(self, window):
+        self.window = window
+        window.events.loaded += confirm_update_started
+        window.events.closing += self._closing
+        window.events.maximized += self._window_maximized
+        window.events.restored += self._window_restored
+
     def bootstrap(self):
         try:
-            username = keyring.get_password(SERVICE, "__last_user__")
-            password = keyring.get_password(SERVICE, username) if username else None
+            username = credential_store.get_password(SERVICE, "__last_user__")
+            password = credential_store.get_password(SERVICE, username) if username else None
         except Exception:
+            logger.exception("credential_bootstrap_failed")
             return {"ok": False, "username": ""}
         return {"saved": bool(username and password), "username": username or ""}
 
@@ -187,7 +201,7 @@ class Bridge:
                         pass
 
     def app_version(self):
-        return f"v0.{self._installed_version}"
+        return f"v{self._installed_version}"
 
     def window_command(self, command):
         if command == "minimize":
@@ -198,7 +212,10 @@ class Bridge:
             else:
                 self.window.maximize()
         elif command == "close":
-            self.window.destroy()
+            if os.name == "nt":
+                self._quit()
+            else:
+                self.window.destroy()
 
     def _window_maximized(self):
         self._maximized = True
@@ -209,53 +226,45 @@ class Bridge:
         self.window.evaluate_js("window.setWindowMaximized(false)")
 
     def check_for_update(self):
-        result = self._release_status
+        status = self._release_status
+        result = {key: status[key] for key in ("version", "ready", "working", "error") if key in status}
+        if not result.get("working") and not result.get("error") and (failure := update_error()):
+            result["error"] = failure
+        return result
+
+    def refresh_update(self, background=False):
+        if not self._release_check_lock.acquire(blocking=False):
+            return self.check_for_update()
         try:
-            failure = UPDATE_FAILURE.read_text(encoding="utf-8")
-        except OSError:
-            failure = ""
-        return {
-            "ok": result["ok"], "version": result.get("version"), "name": result.get("name"),
-            "url": result.get("url"), "automatic": bool(getattr(sys, "frozen", False) and result.get("sha256")),
-            "failure": failure,
-        }
-
-    def refresh_update(self):
-        with self._release_check_lock:
+            if background and self._release_status.get("ready"):
+                return self.check_for_update()
+            self._release_status = {"working": True}
             result = check_release(self._installed_version)
-            if result["ok"]:
-                self._release_status = result
-        return {"ok": result["ok"]}
-
-    def update_progress(self):
-        return self._update_progress
+            if result.get("version"):
+                result = download_release(result)
+            self._release_status = result
+            return self.check_for_update()
+        finally:
+            self._release_check_lock.release()
 
     def install_update(self):
-        release = self._release_status
-        if not self.client.username or not getattr(sys, "frozen", False) or not release.get("sha256") or not release.get("version"):
-            return {"ok": False, "error": "Автоматическая установка этой версии недоступна."}
-        if not self._install_lock.acquire(blocking=False):
-            return {"ok": False, "error": "Обновление уже выполняется."}
-        self._update_progress = {"phase": "download", "received": 0, "total": release["size"]}
+        with self._release_check_lock:
+            release = self._release_status
+            if not release.get("ready"):
+                return {"ok": False, "error": "Сначала скачайте обновление."}
+            result = install_release(release)
+            if result["ok"]:
+                self._release_status = {"working": True}
+                self._quit()
+            else:
+                self._release_status = {**release, "error": result["error"]}
+            return result
 
-        def on_progress(received, total):
-            self._update_progress = {"phase": "download", "received": received, "total": total}
-
-        def install():
-            try:
-                stage_update(release, application_executable(), resource_path("sdo_reborn/install_update.ps1"), on_progress)
-            except Exception as error:
-                logger.warning("update_install_failed type=%s", type(error).__name__)
-                message = str(error) if isinstance(error, UpdateError) else "Не удалось скачать или распаковать обновление. Проверьте подключение и права записи в папку приложения."
-                self._update_progress = {"phase": "error", "error": message}
-                self._install_lock.release()
-                return
-            self._update_progress = {"phase": "restart"}
-            time.sleep(0.65)
-            self._quit()
-
-        threading.Thread(target=install, daemon=True).start()
-        return {"ok": True}
+    def _release_background(self):
+        while not self._stop.is_set():
+            self.refresh_update(background=True)
+            if self._stop.wait(15 * 60):
+                break
 
     def resume(self):
         logger.info("auth_resume_start")
@@ -263,8 +272,8 @@ class Bridge:
             if self.client.username and self.cached_data is not None:
                 logger.info("auth_resume_cached")
                 return {"ok": True, "username": self.client.username, "data": self.cached_data}
-            username = keyring.get_password(SERVICE, "__last_user__")
-            password = keyring.get_password(SERVICE, username) if username else None
+            username = credential_store.get_password(SERVICE, "__last_user__")
+            password = credential_store.get_password(SERVICE, username) if username else None
             if not username or not password:
                 return {"ok": False, "error": "Сохранённый вход не найден"}
             with self._lock.hold():
@@ -277,7 +286,7 @@ class Bridge:
             logger.warning("auth_resume_failed type=SDOError")
             return {"ok": False, "error": str(error)}
         except Exception as error:
-            logger.error("auth_resume_failed type=%s", type(error).__name__)
+            logger.exception("auth_resume_failed type=%s", type(error).__name__)
             return {"ok": False, "error": "Не удалось прочитать сохранённый вход"}
 
     def login(self, username: str, password: str):
@@ -288,8 +297,8 @@ class Bridge:
                 self.files = StudentFiles(self.client)
                 self.student_sections = StudentSections(self.client, self.files)
                 self._activity_files.clear()
-                keyring.set_password(SERVICE, username.strip(), password)
-                keyring.set_password(SERVICE, "__last_user__", username.strip())
+                credential_store.set_password(SERVICE, username.strip(), password)
+                credential_store.set_password(SERVICE, "__last_user__", username.strip())
                 data = self.client.dashboard()
                 self.cached_data = data
             logger.info("auth_login_success")
@@ -298,8 +307,8 @@ class Bridge:
             logger.warning("auth_login_failed type=SDOError")
             return {"ok": False, "error": str(error)}
         except Exception as error:
-            logger.error("auth_login_failed type=%s", type(error).__name__)
-            return {"ok": False, "error": "Не удалось сохранить вход в диспетчере учётных данных Windows"}
+            logger.exception("auth_login_failed type=%s", type(error).__name__)
+            return {"ok": False, "error": "Не удалось сохранить вход в системном хранилище учётных данных"}
 
     def refresh(self):
         logger.info("data_refresh_start")
@@ -316,18 +325,24 @@ class Bridge:
         with self._lock.hold():
             return self._section_operation("dashboard_panel", self.client.dashboard_panel, panel)
 
-    def assignments(self, course_url: str):
-        try:
-            with self._lock.hold():
-                return {"ok": True, "items": self.client.assignments(course_url)}
-        except SDOError as error:
-            return {"ok": False, "error": str(error)}
-
     def topics(self, course_url: str):
         return self._section_operation("course", self.student_sections.course, course_url, priority=True)
 
     def course_progress(self, course_url: str):
         return self._section_operation("course_progress", self.student_sections.course_progress, course_url)
+
+    def start_program(self, program):
+        try:
+            with self._lock.hold():
+                self.student_sections.start_program(program)
+            return {"ok": True}
+        except SDOError as error:
+            return {"ok": False, "error": str(error)}
+
+    def sign_student_card(self, program):
+        with self._lock.hold(priority=True):
+            return self._section_operation("sign_student_card", self.student_sections.sign_student_card,
+                                           program, priority=True)
 
     def curriculum(self, program=""):
         try:
@@ -369,7 +384,7 @@ class Bridge:
         empty = {"active": "", "profiles": {}}
         if not self.client.username:
             return empty
-        config = json.loads(keyring.get_password(SERVICE + "-study-ai", self.client.username) or "{}")
+        config = json.loads(credential_store.get_password(SERVICE + "-study-ai", self.client.username) or "{}")
         if isinstance(config.get("profiles"), dict):
             return config
         if config.get("key") and config.get("mode") in ("gemini", "relay"):
@@ -380,44 +395,42 @@ class Bridge:
     def _study_config(self):
         try:
             state = self._study_keys()
-            return state["profiles"].get(state["active"], {})
+            active = state["profiles"].get(state["active"], {})
+            return active if active.get("mode") == "gemini" else {"mode": "gemini"}
         except Exception:
-            return {}
+            logger.exception("study_config_failed")
+            return {"mode": "gemini"}
 
     def study_ai_settings(self):
         state = self._study_keys()
         return {"active": state["active"], "profiles": [
             {"id": identity, "name": profile["name"], "mode": profile["mode"]}
-            for identity, profile in state["profiles"].items()
+            for identity, profile in state["profiles"].items() if profile.get("mode") == "gemini"
         ]}
 
-    def save_study_ai_settings(self, mode, url, key, name):
-        from urllib.parse import urlsplit
+    def save_study_ai_settings(self, key, name):
         from uuid import uuid4
         username = self.client.username
-        if not username or mode not in ("gemini", "relay") or not all(isinstance(value, str) for value in (url, key, name)):
+        if not username or not all(isinstance(value, str) for value in (key, name)):
             return {"ok": False, "error": "Некорректные настройки ИИ."}
-        url, key, name = url.strip(), key.strip(), name.strip()
+        key, name = key.strip(), name.strip()
         if not name or len(name) > 60 or not key:
             return {"ok": False, "error": "Введите ключ и название длиной до 60 символов."}
         try:
-            if mode == "relay" and url:
-                parsed = urlsplit(url)
-                if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment or len(url) > 500:
-                    raise ValueError()
             if len(key) > 1024 or any(not 33 <= ord(c) <= 126 for c in key):
                 raise ValueError()
             with self._study_keys_lock:
                 state = self._study_keys()
                 identity = uuid4().hex
-                state["profiles"][identity] = {"name": name, "mode": mode, "url": url if mode == "relay" else "", "key": key}
+                state["profiles"][identity] = {"name": name, "mode": "gemini", "key": key}
                 state["active"] = identity
-                keyring.set_password(SERVICE + "-study-ai", username, json.dumps(state, ensure_ascii=False))
+                credential_store.set_password(SERVICE + "-study-ai", username, json.dumps(state, ensure_ascii=False))
             return {"ok": True}
         except ValueError:
-            return {"ok": False, "error": "Проверьте HTTPS-адрес и формат ключа."}
+            return {"ok": False, "error": "Проверьте формат ключа Gemini."}
         except Exception:
-            return {"ok": False, "error": "Не удалось сохранить ключ в хранилище учётных данных Windows."}
+            logger.exception("study_key_save_failed")
+            return {"ok": False, "error": "Не удалось сохранить ключ в системном хранилище учётных данных."}
 
     def manage_study_ai_keys(self, action, identity=""):
         username = self.client.username
@@ -428,8 +441,10 @@ class Bridge:
                 state = self._study_keys()
                 profiles = state["profiles"]
                 if action == "clear":
-                    profiles.clear()
-                elif action == "select" and identity in profiles:
+                    state["profiles"] = profiles = {
+                        key: value for key, value in profiles.items() if value.get("mode") != "gemini"
+                    }
+                elif action == "select" and profiles.get(identity, {}).get("mode") == "gemini":
                     state["active"] = identity
                 elif action == "remove" and identity in profiles:
                     del profiles[identity]
@@ -437,9 +452,10 @@ class Bridge:
                     return {"ok": False, "error": "Подключение уже недоступно."}
                 if state["active"] not in profiles:
                     state["active"] = next(iter(profiles), "")
-                keyring.set_password(SERVICE + "-study-ai", username, json.dumps(state, ensure_ascii=False))
+                credential_store.set_password(SERVICE + "-study-ai", username, json.dumps(state, ensure_ascii=False))
             return {"ok": True}
         except Exception:
+            logger.exception("study_keys_manage_failed")
             return {"ok": False, "error": "Не удалось изменить сохранённые подключения."}
 
     def study_ai(self, scope, payload, cached_only=False):
@@ -472,12 +488,12 @@ class Bridge:
         except (AIError, SDOError) as error:
             return {"ok": False, "error": str(error)}
         except Exception as error:
-            logger.warning("study_pdf_failed type=%s", type(error).__name__)
+            logger.exception("study_pdf_failed type=%s", type(error).__name__)
             return {"ok": False, "error": "Не удалось подготовить PDF-конспект."}
 
     def _summary_pdf_bytes(self, title, url):
-        from .summary_pdf import summary_pdf
         from .study_ai import AIError
+        from .summary_pdf import summary_pdf
         result = self.study_pdf_topics([{"url": url, "title": title, "pdfs": []}], "cached")
         if not result["ok"] or not result["data"]:
             raise AIError(result.get("error", "Сначала подготовьте конспект."))
@@ -491,7 +507,7 @@ class Bridge:
             with self._lock.hold(False):
                 return {"ok": True, "data": render_pdf_page(pdf, index)}
         except Exception as error:
-            logger.warning("study_summary_render_failed type=%s", type(error).__name__)
+            logger.exception("study_summary_render_failed type=%s", type(error).__name__)
             return {"ok": False, "error": "Не удалось открыть страницу конспекта."}
 
     def save_study_summary_pdf(self, title, url):
@@ -506,7 +522,7 @@ class Bridge:
                 path.write_bytes(pdf)
             return {"ok": True, "saved": bool(selected)}
         except Exception as error:
-            logger.warning("study_summary_save_failed type=%s", type(error).__name__)
+            logger.exception("study_summary_save_failed type=%s", type(error).__name__)
             return {"ok": False, "error": "Не удалось сохранить PDF-конспект."}
 
     def pdf_page(self, url, index):
@@ -518,18 +534,14 @@ class Bridge:
     def activity_pick(self, token):
         try:
             section = self.student_sections
-            limit = section.forms.upload_limit(token)
-            if limit is not None and limit <= 0:
-                raise SDOError("Все места для вложений заняты")
+            limit = section.validate_activity_attachments(token)
             result = self.window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=limit != 1)
             if not result:
                 return {"ok": True, "names": None}
-            if limit is not None and len(result) > limit:
-                raise SDOError(f"Можно выбрать не больше {limit} файлов")
             with self._lock.hold():
                 if section is not self.student_sections:
                     raise SDOError("Учётная запись изменилась")
-                section.forms.upload_limit(token)
+                section.validate_activity_attachments(token, len(result))
                 self._activity_files[token] = result
                 while len(self._activity_files) > 35:
                     del self._activity_files[next(iter(self._activity_files))]
@@ -575,7 +587,7 @@ class Bridge:
         except DocumentError as error:
             return {"ok": False, "error": str(error)}
         except Exception as error:
-            logger.warning("document_check_failed type=%s", type(error).__name__)
+            logger.exception("document_check_failed type=%s", type(error).__name__)
             return {"ok": False, "error": "Не удалось завершить поиск совпадений."}
         finally:
             self._document_check_lock.release()
@@ -608,7 +620,7 @@ class Bridge:
             logger.warning("section_failed section=%s type=SDOError", name)
             return {"ok": False, "error": str(error)}
         except Exception as error:
-            logger.error("section_failed section=%s type=%s", name, type(error).__name__)
+            logger.exception("section_failed section=%s type=%s", name, type(error).__name__)
             return {"ok": False, "error": "Не удалось прочитать ответ СДО"}
 
     def log_event(self, kind: str, detail: str = ""):
@@ -626,7 +638,7 @@ class Bridge:
             logger.info("messages_list_loaded count=%d", len(rows))
             return {"ok": True, "items": rows}
         except Exception as error:
-            logger.warning("messages_list_failed type=%s", type(error).__name__)
+            logger.exception("messages_list_failed type=%s", type(error).__name__)
             return {"ok": False, "error": str(error) if isinstance(error, SDOError) else "Не удалось загрузить сообщения"}
 
     def search_people(self, query):
@@ -648,7 +660,7 @@ class Bridge:
             logger.info("messages_thread_loaded count=%d", len(rows))
             return {"ok": True, "items": rows}
         except Exception as error:
-            logger.warning("messages_thread_failed type=%s", type(error).__name__)
+            logger.exception("messages_thread_failed type=%s", type(error).__name__)
             return {"ok": False, "error": str(error) if isinstance(error, SDOError) else "Не удалось загрузить переписку"}
 
     def send_message(self, conversation_id: int, text: str):
@@ -658,17 +670,17 @@ class Bridge:
             logger.info("message_sent conversation=%d", int(conversation_id))
             return {"ok": True}
         except Exception as error:
-            logger.warning("message_send_failed type=%s", type(error).__name__)
+            logger.exception("message_send_failed type=%s", type(error).__name__)
             return {"ok": False, "error": str(error) if isinstance(error, SDOError) else "Не удалось отправить сообщение"}
 
     def logout(self):
         logger.info("auth_logout")
-        username = keyring.get_password(SERVICE, "__last_user__")
+        username = credential_store.get_password(SERVICE, "__last_user__")
         if username:
             try:
-                keyring.delete_password(SERVICE, username)
-                keyring.delete_password(SERVICE, "__last_user__")
-            except keyring.errors.PasswordDeleteError:
+                credential_store.delete_password(SERVICE, username)
+                credential_store.delete_password(SERVICE, "__last_user__")
+            except PasswordDeleteError:
                 logger.info("auth_logout_saved_entry_absent")
         with self._lock.hold(priority=True), self._home_cache_lock:
             cache_owner = self.client.username or username
@@ -691,9 +703,9 @@ class Bridge:
         try:
             theme = APPEARANCE_FILE.read_text(encoding="ascii").strip()
         except (OSError, UnicodeError):
-            theme = "night"
+            theme = DEFAULT_APPEARANCE
         return {"autostart": self._autostart_enabled(), "sounds": not MUTED_NOTIFICATIONS.exists(),
-                "theme": theme if theme in APPEARANCES else "night"}
+                "theme": theme if theme in APPEARANCES else DEFAULT_APPEARANCE}
 
     def set_appearance(self, theme):
         if not isinstance(theme, str) or theme not in APPEARANCES:
@@ -752,8 +764,6 @@ class Bridge:
             return False
 
     def _closing(self):
-        if not self._quitting and self._install_lock.locked():
-            return False
         if not self._quitting and self._tray and self._tray.visible:
             self.window.hide()
             return False
@@ -772,6 +782,8 @@ class Bridge:
                 self.window.destroy()
 
     def _start_tray(self):
+        if os.name != "nt":
+            return
         try:
             import pystray
             from pystray._util import win32
@@ -798,6 +810,7 @@ class Bridge:
             self._tray.run_detached(setup=show_icon)
             ready.wait(timeout=2)
         except Exception:
+            logger.exception("tray_start_failed")
             self._tray = None
 
     def _notify(self, message, sound):
@@ -815,15 +828,6 @@ class Bridge:
             except RuntimeError:
                 logger.warning("notification_sound_failed")
         return delivered
-
-    def _release_background(self):
-        while not self._stop.is_set():
-            try:
-                self.refresh_update()
-            except Exception as error:
-                logger.warning("release_poll_failed type=%s", type(error).__name__)
-            if self._stop.wait(RELEASE_INTERVAL):
-                break
 
     def _background(self):
         previous_notifications = None
@@ -855,31 +859,84 @@ class Bridge:
                     self._notify("Есть новые сообщения в СДО", "SystemNotification")
                 previous_unread = current_unread
             except Exception as error:
-                logger.warning("notification_poll_failed type=%s", type(error).__name__)
+                logger.exception("notification_poll_failed type=%s", type(error).__name__)
 
 
 def main():
+    configure_media()
     setup_logging()
     # Each running copy must serve its own UI assets, including when an older copy is in the tray.
     webview.settings["DEFAULT_HTTP_PORT"] = 0
+    webview.settings["DRAG_REGION_SELECTOR"] = (
+        ".pywebview-drag-region, .app-header, "
+        ".app-header :not(:is(button, summary, a, input, select, textarea, .nav-popover), "
+        ":is(button, summary, a, .nav-popover) *)"
+    )
+    webview.settings["DRAG_REGION_DIRECT_TARGET_ONLY"] = True
     bridge = Bridge()
     window = webview.create_window(
-        "ОСЭК-Remastered", str(resource_path("web/index.html")), js_api=bridge,
-        width=1180, height=780, min_size=(850, 600), background_color="#091632",
+        "OSEK" if os.name == "nt" else "OSEK Linux", str(resource_path("web/index.html")), js_api=bridge,
+        width=1180, height=840 if os.name == "nt" else 780, min_size=(850, 600), background_color="#091632",
         frameless=True, easy_drag=False,
     )
-    bridge.window = window
-    window.events.closing += bridge._closing
-    window.events.maximized += bridge._window_maximized
-    window.events.restored += bridge._window_restored
-    window.events.loaded += lambda: acknowledge_restart(application_executable())
+    run_js = window.run_js
+
+    def run_bridge_js(script):
+        # PyWebView builds its API with new Function, which the UI CSP blocks.
+        if "window.pywebview = {" in script:
+            script += """
+            window.pywebview._createApi = function (functions) {
+                for (const {func} of functions) {
+                    const path = func.split('.');
+                    const name = path.pop();
+                    const api = path.reduce((parent, key) => (parent[key] ??= {}), this.api);
+                    this._returnValuesCallbacks[func] = {};
+                    api[name] = (...args) => {
+                        const id = String(Math.random()).slice(2);
+                        const result = new Promise((resolve, reject) => this._checkValue(func, resolve, reject, id));
+                        this._jsApiCallback(func, args, id);
+                        return result;
+                    };
+                }
+            };
+            """
+        return run_js(script if os.name == "nt" else script + "\n;true;")
+
+    window.run_js = run_bridge_js
+
+    if os.name == "nt":
+        from .platforms.windows_window import center_in_work_area
+
+        window.events.before_show += center_in_work_area
+        window.evaluate_js = window.run_js
+    else:
+        # Use the raw WebKit callback instead of evaluate_js, which calls eval.
+        def send_gtk_js(script):
+            from webview.platforms.gtk import BrowserView, glib
+
+            def deliver():
+                view = BrowserView.instances.get(window.uid)
+                if view is not None:
+                    view.webview.evaluate_javascript(script, -1, None, None, None, None)
+
+            # The WebKit loop can stop before a reply to the close command is delivered.
+            glib.idle_add(deliver)
+
+        window.evaluate_js = send_gtk_js
+    bridge.bind_window(window)
 
     def startup():
         bridge._start_tray()
         threading.Thread(target=bridge._release_background, daemon=True).start()
         threading.Thread(target=bridge._background, daemon=True).start()
 
-    webview.start(startup, gui="edgechromium", private_mode=False, storage_path=str(Path(os.environ.get("APPDATA", Path.home())) / "SDO-Reborn"))
+    webview.start(
+        startup,
+        icon=None if os.name == "nt" else str(resource_path("assets/icon.png")),
+        gui="edgechromium" if os.name == "nt" else "gtk",
+        private_mode=False,
+        storage_path=str(Path(os.environ.get("APPDATA", Path.home())) / "SDO-Reborn"),
+    )
 
 
 if __name__ == "__main__":

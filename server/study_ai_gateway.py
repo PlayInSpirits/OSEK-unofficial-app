@@ -1,5 +1,4 @@
 """Private relay. Bind to loopback and expose through a TLS reverse proxy."""
-import hashlib
 import hmac
 import json
 import os
