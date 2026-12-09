@@ -174,6 +174,27 @@ class LinuxRegressions(unittest.TestCase):
         with self.assertRaises(SDOError):
             forms.submit(descriptions[0]["token"], 0, {"answer": "invalid"}, [])
 
+    def test_assignment_upload_uses_draft_root_not_breadcrumb_metadata(self):
+        forms = ActivityForms(SimpleNamespace())
+        settings = {
+            "filepicker": {"repositories": {"1": {"type": "upload", "id": 1}}},
+            "client_id": "picker", "itemid": 42, "context": {"id": 7},
+            "path": [{"name": "Файлы", "path": "/"}],
+        }
+
+        def request(method, url, *, data, headers):
+            fields = dict(data.fields)
+            self.assertEqual(fields["savepath"], "/")
+            self.assertEqual(fields["itemid"], "42")
+            self.assertEqual(fields["repo_upload_file"][0], "answer.docx")
+            return SimpleNamespace(json=lambda: {"file": "answer.docx"})
+
+        forms.client._request = request
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "answer.docx"
+            path.write_bytes(b"fixture")
+            forms._upload(path, settings, "fixture")
+
     def test_book_page_is_saved_and_reused_by_new_viewer(self):
         image = "https://sdo.i-spo.ru/pluginfile.php/7/mod_gbooks/pages/1.png"
         with (

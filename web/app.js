@@ -2096,7 +2096,7 @@ function paintUpdate(result) {
   retryUpdate.disabled = Boolean(result.working || updateBusy);
   updateStatus.textContent = result.error || (result.working ? 'Проверяю и скачиваю обновление…'
     : result.ready ? (quizActive ? 'Обновление скачано. Завершите тест, чтобы установить его.'
-        : 'Версия v' + result.version + ' скачана и проверена.')
+        : 'Версия v' + result.version.replace(/^(\d+\.\d+)\.0$/, '$1') + ' скачана и проверена.')
     : 'Доступных обновлений нет.');
 }
 

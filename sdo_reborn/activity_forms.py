@@ -178,7 +178,7 @@ class ActivityForms:
         accepted = types if isinstance(types, list) else [types]
         fields = [
             ("repo_id", str(repository["id"])), ("env", "filemanager"),
-            ("savepath", str(settings.get("path") or "/")), ("sesskey", sesskey),
+            ("savepath", "/"), ("sesskey", sesskey),
             ("client_id", str(settings["client_id"])), ("itemid", str(settings["itemid"])),
             ("ctx_id", str(settings["context"]["id"])), ("maxbytes", str(max_bytes)),
             ("areamaxbytes", str(settings.get("areamaxbytes") or -1)),

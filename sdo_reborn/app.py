@@ -202,7 +202,7 @@ class Bridge:
                         pass
 
     def app_version(self):
-        return f"v{self._installed_version}"
+        return "v" + self._installed_version.removesuffix(".0")
 
     def window_command(self, command):
         if command == "minimize":
