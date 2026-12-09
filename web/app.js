@@ -1126,6 +1126,7 @@ function assignmentDraftButton(reading, status) {
     const topic = source.title.replace(/^тема\s+\d+(?:\.\d+)+[. :–-]*/i, '').trim() || source.title;
     const args = [reading.reference.course.title, number, topic, source.title, source.url, instructions];
     button.disabled = true;
+    activityRequests += 1;
     status.textContent = 'Открываю материал темы и готовлю черновик…';
     try {
       const api = window.pywebview.api;
@@ -1141,11 +1142,14 @@ function assignmentDraftButton(reading, status) {
     } catch (error) {
       status.textContent = error.message;
     } finally {
+      activityRequests -= 1;
       button.disabled = false;
     }
   };
   return button;
 }
+
+let activityRequests = 0;
 
 function renderActivityForm(data, reading) {
   const form = element('form', 'panel resource-block activity-form');
@@ -1153,6 +1157,7 @@ function renderActivityForm(data, reading) {
   const status = element('p', 'muted');
   status.setAttribute('role', 'status');
   let files = [];
+  form.addEventListener('input', () => { reading.workSaved = false; });
   if (data.upload) {
     controls.append(element('h2', '', 'Загрузить ответ'));
     if (data.existingCount) controls.append(element('p', 'muted', data.existingFiles.join(', ') || 'На СДО уже есть вложения.'));
@@ -1164,15 +1169,19 @@ function renderActivityForm(data, reading) {
     const selection = element('p', 'muted');
     pick.onclick = async () => {
       try {
+        activityRequests += 1;
         const result = await window.pywebview.api.activity_pick(data.token);
         if (!result.ok) throw Error(result.error);
         if (result.names) {
           files = result.names;
+          if (files.length) reading.workSaved = false;
           selection.textContent = files.join(', ');
           remove.classList.toggle('hidden', !files.length);
         }
       } catch (error) {
         status.textContent = error.message;
+      } finally {
+        activityRequests -= 1;
       }
     };
     remove.onclick = () => {
@@ -1291,12 +1300,14 @@ function renderActivityForm(data, reading) {
     const version = readerVersion;
     const isQuiz = quizSession === reading || new URL(reading.url).pathname.startsWith('/mod/quiz/');
     if (isQuiz) submittingQuiz = true;
+    activityRequests += 1;
     controls.disabled = true;
     status.textContent = files.length ? 'Загружаю файл и сохраняю ответ…' : 'Отправляю данные в СДО…';
     try {
       const result = await window.pywebview.api.activity_submit(data.token, index, values, Boolean(files.length));
       if (version !== readerVersion) return;
       if (!result.ok) throw Error(result.error);
+      reading.workSaved = true;
       paintReader(result.data, reading);
       playInterfaceSound('confirm');
       $('reader-status').textContent = result.data.notice || 'СДО подтвердила действие.';
@@ -1308,7 +1319,10 @@ function renderActivityForm(data, reading) {
       reload.type = 'button';
       reload.onclick = renderReader;
       form.append(reload);
-    } finally { if (isQuiz) submittingQuiz = false; }
+    } finally {
+      activityRequests -= 1;
+      if (isQuiz) submittingQuiz = false;
+    }
   });
   return form;
 }
@@ -2000,6 +2014,7 @@ async function signedIn(result) {
   const lastPage = sessionStorage.getItem('osek-page');
   if (lastPage && document.getElementById('page-' + lastPage)) showPage(lastPage);
   else showPage('home');
+  refreshUpdateDisplay().catch(() => {});
 }
 
 async function refreshSignedIn(account, cachedDashboard) {
@@ -2087,58 +2102,103 @@ async function init() {
 const updateStatus = $('settings-update-status');
 const retryUpdate = $('check-for-update');
 const installUpdate = $('install-update');
+const updateDialog = $('update-dialog');
+const updateContinue = $('update-continue');
 let updateBusy = false;
+let updateInstalling = false;
+let updateInstallError = '';
+
+function workBlocksUpdate() {
+  return Boolean(quizSession || parkedQuiz || submittingQuiz || activityRequests ||
+    pendingReferenceSections.size || questionAIPending ||
+    document.querySelector('dialog[open]:not(#update-dialog)') ||
+    readerHistory.some(reading => {
+      if (reading.section !== 'material') return false;
+      const path = new URL(reading.url).pathname;
+      if (path.startsWith('/mod/quiz/')) {
+        return reading === readerHistory.at(-1) && /\/(?:attempt|summary)\.php$/.test(path);
+      }
+      return !reading.workSaved && isCourseActivity({kind: path.split('/')[2], title: reading.title});
+    }));
+}
 
 function paintUpdate(result) {
-  const quizActive = Boolean(quizSession || parkedQuiz || submittingQuiz);
+  const blocked = workBlocksUpdate();
   installUpdate.classList.toggle('hidden', !result.ready);
-  installUpdate.disabled = quizActive || updateBusy;
-  retryUpdate.disabled = Boolean(result.working || updateBusy);
+  installUpdate.disabled = blocked || updateBusy || updateInstalling;
+  retryUpdate.disabled = Boolean(result.working || updateBusy || updateInstalling);
+  const version = result.version?.replace(/^(\d+\.\d+)\.0$/, '$1');
   updateStatus.textContent = result.error || (result.working ? 'Проверяю и скачиваю обновление…'
-    : result.ready ? (quizActive ? 'Обновление скачано. Завершите тест, чтобы установить его.'
-        : 'Версия v' + result.version.replace(/^(\d+\.\d+)\.0$/, '$1') + ' скачана и проверена.')
+    : result.ready ? (blocked ? 'Обновление скачано. Установлю его после завершения работы.'
+        : 'Версия v' + version + ' скачана и проверена.')
     : 'Доступных обновлений нет.');
+
+  if (updateInstalling) return;
+  if (homeCacheOwner && !blocked && result.working && version && !result.error) {
+    showUpdateDialog('Скачиваю обновление ' + version + ' с GitHub…');
+  } else if (updateDialog.open && !result.ready) {
+    if (result.error) showUpdateDialog(result.error, true);
+    else if (!updateBusy) updateDialog.close();
+  }
+}
+
+function showUpdateDialog(message, failed = false) {
+  $('update-dialog-status').textContent = message;
+  $('dialog-update-progress').classList.toggle('hidden', failed);
+  updateContinue.classList.toggle('hidden', !failed);
+  if (!updateDialog.open) updateDialog.showModal();
+}
+
+updateDialog.addEventListener('cancel', event => event.preventDefault());
+updateContinue.addEventListener('click', () => updateDialog.close());
+
+async function installReadyUpdate() {
+  if (workBlocksUpdate() || updateBusy || updateInstalling) return;
+  updateInstalling = true;
+  updateInstallError = '';
+  installUpdate.disabled = retryUpdate.disabled = true;
+  showUpdateDialog('Устанавливаю обновление. ОСЭК откроется заново…');
+  try {
+    const result = await window.pywebview.api.install_update();
+    if (result.ok) return;
+    throw Error(result.error);
+  } catch (error) {
+    updateInstalling = false;
+    updateInstallError = error.message || 'Не удалось установить обновление.';
+    paintUpdate({ready: true, error: updateInstallError});
+    showUpdateDialog(updateInstallError, true);
+  }
+}
+
+async function refreshUpdateDisplay() {
+  if (updateBusy || updateInstalling) return;
+  const result = await window.pywebview.api.check_for_update();
+  if (updateBusy || updateInstalling) return;
+  paintUpdate(updateInstallError && result.ready ? {...result, error: updateInstallError} : result);
+  if (homeCacheOwner && result.ready && !result.error && !updateInstallError) await installReadyUpdate();
 }
 
 async function showReleaseStatus() {
-  const api = window.pywebview.api;
-  $('app-version').textContent = await api.app_version();
-  const refresh = async () => {
-    if (!updateBusy) paintUpdate(await api.check_for_update());
-  };
-  await refresh();
-  window.setInterval(() => refresh().catch(() => {}), 2000);
+  $('app-version').textContent = await window.pywebview.api.app_version();
+  window.setInterval(() => refreshUpdateDisplay().catch(() => {}), 1000);
+  await refreshUpdateDisplay();
 }
 
 retryUpdate.addEventListener('click', async () => {
+  updateInstallError = '';
   updateBusy = true;
   paintUpdate({working: true});
   try {
-    const result = await window.pywebview.api.refresh_update();
-    updateBusy = false;
-    paintUpdate(result);
+    await window.pywebview.api.refresh_update();
   } catch {
-    updateBusy = false;
     paintUpdate({error: 'Не удалось проверить обновления. Повторите попытку.'});
+  } finally {
+    updateBusy = false;
+    await refreshUpdateDisplay().catch(() => {});
   }
 });
 
-installUpdate.addEventListener('click', async () => {
-  if (quizSession || parkedQuiz || submittingQuiz || updateBusy) return;
-  updateBusy = true;
-  installUpdate.disabled = retryUpdate.disabled = true;
-  updateStatus.textContent = 'Готовлю обновление. Приложение закроется и откроется заново.';
-  let status;
-  try {
-    const result = await window.pywebview.api.install_update();
-    status = result.ok ? {working: true} : {ready: true, error: result.error};
-  } catch {
-    status = {ready: true, error: 'Не удалось установить обновление. Повторите попытку.'};
-  } finally {
-    updateBusy = false;
-    paintUpdate(status);
-  }
-});
+installUpdate.addEventListener('click', installReadyUpdate);
 
 function fitNavigation(group) {
   const menu = group.querySelector('.nav-popover');

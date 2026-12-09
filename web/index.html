@@ -279,6 +279,14 @@
     <span id="client-caption" class="client-caption hidden">Неофициальный клиент ОСЭК</span>
     <span id="app-version"></span>
   </footer>
+  <dialog id="update-dialog" class="update-dialog" aria-labelledby="update-heading">
+    <h2 id="update-heading">Обновление ОСЭК</h2>
+    <p id="update-dialog-status" role="status"></p>
+    <progress id="dialog-update-progress" aria-label="Ход обновления"></progress>
+    <div class="update-actions">
+      <button id="update-continue" type="button" class="ghost hidden">Продолжить работу</button>
+    </div>
+  </dialog>
   <script src="contacts.js"></script>
   <script src="app.js"></script>
 </body>

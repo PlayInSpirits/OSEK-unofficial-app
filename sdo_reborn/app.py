@@ -250,6 +250,7 @@ class Bridge:
             self._release_status = {"working": True}
             result = check_release(self._installed_version)
             if result.get("version"):
+                self._release_status = {"working": True, "version": result["version"]}
                 result = download_release(result)
             self._release_status = result
             return self.check_for_update()
