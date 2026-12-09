@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, call, patch
 
 from bs4 import BeautifulSoup
 
@@ -13,7 +13,7 @@ from sdo_reborn.client import SDOClient, SDOError
 from sdo_reborn.document_check import read_document
 from sdo_reborn.documents import StudentFiles
 from sdo_reborn.sections import StudentSections, project_content
-from sdo_reborn.study_ai import StudyAI
+from sdo_reborn.study_ai import AIError, StudyAI
 from sdo_reborn.summary_pdf import summary_pdf
 
 BASE = "https://sdo.i-spo.ru/mod/quiz/attempt.php"
@@ -254,6 +254,59 @@ class LinuxRegressions(unittest.TestCase):
             self.assertEqual(sections.lesson_pdf(result["localLessonPdf"]), pdf)
             files._lesson_cache_path(topic).write_bytes(b"%PDF-1.4 truncated")
             self.assertEqual(files.cached_lesson_pdf(topic), b"")
+
+    def test_study_actions_have_separate_two_minute_cooldowns(self):
+        study = StudyAI(Path("unused.sqlite3"))
+        with (
+            patch("sdo_reborn.study_ai.time.monotonic", return_value=100) as clock,
+            patch.object(study, "direct") as request,
+        ):
+            study._timed_request("key", "quiz", {})
+            study._timed_request("key", "pdf_topics", [])
+            study.assignment("key", {"topic": "Тема"}, b"%PDF-")
+            for kind in ("question", "summary", "assignment"):
+                with self.assertRaisesRegex(AIError, "120 с"):
+                    study._timed_request("key", kind, {})
+            clock.return_value = 219.1
+            with self.assertRaisesRegex(AIError, "1 с"):
+                study._timed_request("key", "quiz", {})
+            clock.return_value = 220
+            study._timed_request("key", "quiz", {})
+            self.assertEqual(request.call_count, 4)
+
+    def test_gemini_retries_summary_and_assignment_only_on_503(self):
+        for kind, payload in (
+            ("pdf_topics", [("topic-1", "Тема", [b"%PDF-"])]),
+            ("assignment", ({"topic": "Тема"}, b"%PDF-")),
+        ):
+            unavailable = MagicMock(status_code=503)
+            success = MagicMock(status_code=200)
+            success.json.return_value = {
+                "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "[]"}]}}],
+            }
+            with (
+                patch("sdo_reborn.study_ai.requests.post", side_effect=[unavailable, unavailable, success]) as post,
+                patch("sdo_reborn.study_ai.time.sleep") as delay,
+            ):
+                self.assertEqual(StudyAI.direct("key", kind, payload), [])
+                self.assertEqual(post.call_count, 3)
+                self.assertEqual(unavailable.close.call_count, 2)
+                self.assertEqual(delay.call_args_list, [call(3), call(9)])
+
+    def test_pdf_summary_waits_five_minutes_and_reports_read_timeout(self):
+        from requests.exceptions import ReadTimeout
+
+        topic = {"url": PDF, "title": "Тема", "pdfs": [PDF]}
+        with (
+            TemporaryDirectory() as directory,
+            patch("sdo_reborn.study_ai.requests.post", side_effect=ReadTimeout) as request,
+        ):
+            study = StudyAI(Path(directory) / "study.sqlite3")
+            with self.assertRaisesRegex(AIError, "не ответил за 5 минут"):
+                study.topic_summaries("student", [topic], {"mode": "gemini", "key": "fixture"},
+                                      lambda _: b"%PDF-", "generate")
+            request.assert_called_once()
+            self.assertEqual(request.call_args.kwargs["timeout"], (7, 300))
 
     def test_saved_summary_reopens_after_restart_without_contacting_gemini_or_sdo(self):
         topic = {"url": "https://sdo.i-spo.ru/mod/page/view.php?id=17", "title": "Тема", "pdfs": [PDF]}

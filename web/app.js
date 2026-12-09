@@ -505,12 +505,12 @@ function renderReferenceTopics() {
         button.textContent = 'Выжимка раздела сохранена';
         syncReferenceSection(section);
       };
-      const button = addStudyButton(actions, 'Создать выжимку материалов колледжа в этом разделе', async () => {
+      const button = addStudyButton(actions, 'Создать выжимку материалов колледжа в этом разделе', async updateStatus => {
         if (pendingReferenceSections.size) return {ok: false, error: 'Другой раздел уже обрабатывается.'};
         pendingReferenceSections.add(sectionKey);
         syncReferenceSection(actions.parentElement);
         try {
-          return await generateSectionSummaries(sectionTopics);
+          return await generateSectionSummaries(sectionTopics, updateStatus);
         } finally {
           pendingReferenceSections.delete(sectionKey);
           content.querySelectorAll('[data-summary-section]').forEach(syncReferenceSection);
@@ -562,19 +562,40 @@ function referencePdfLinks(blocks) {
   return [...links];
 }
 
-async function generateSectionSummaries(topics) {
+async function generateSectionSummaries(topics, updateStatus) {
   const api = window.pywebview.api;
+  updateStatus('Проверяю материалы раздела…');
   const cached = await api.study_pdf_topics(topics, 'cached');
   if (!cached.ok) return cached;
   const saved = new Set(cached.data.filter(item => item.markdown).map(item => item.index));
   const missing = [];
+  let lookupError = '';
   for (const [index, topic] of topics.entries()) {
     if (saved.has(index)) continue;
-    const resolved = await resolveTopicPdfs(topic).catch(() => null);
-    if (resolved?.pdfs.length) missing.push(resolved);
+    try {
+      const resolved = await resolveTopicPdfs(topic);
+      if (resolved.pdfs.length) missing.push(resolved);
+    } catch (error) {
+      lookupError ||= error.message;
+    }
   }
-  if (!missing.length && !saved.size) return {ok: false, error: 'В этом разделе не найдено доступных PDF.'};
-  const generated = missing.length ? await api.study_pdf_topics(missing, 'generate') : {ok: true, data: []};
+  if (!missing.length && !saved.size) return {ok: false, error: lookupError || 'В этом разделе не найдено доступных PDF.'};
+  let generated = {ok: true, data: []};
+  if (missing.length) {
+    const started = performance.now();
+    const updateTime = () => {
+      const elapsed = Math.floor((performance.now() - started) / 1000);
+      const time = `${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, '0')}`;
+      updateStatus(`Gemini готовит конспект… ${time}`);
+    };
+    updateTime();
+    const timer = setInterval(updateTime, 1000);
+    try {
+      generated = await api.study_pdf_topics(missing, 'generate');
+    } finally {
+      clearInterval(timer);
+    }
+  }
   if (!generated.ok) return generated;
   const count = saved.size + generated.data.filter(item => item.markdown).length;
   const warning = generated.data.map(item => item.warning).filter(Boolean).join(' ');
@@ -588,7 +609,8 @@ async function resolveTopicPdfs(topic) {
   const result = await window.pywebview.api.student_section('material', '', topic.url);
   if (!result.ok) throw Error(result.error);
   const blocks = result.data.blocks || [];
-  return {...topic, pdfs: hasBookPages(blocks) ? [topic.url] : referencePdfLinks(blocks)};
+  return {...topic, pdfs: result.data.localLessonPdf || hasBookPages(blocks)
+    ? [result.data.localLessonPdf || topic.url] : referencePdfLinks(blocks)};
 }
 
 function mountTopicSummary(content, topic) {
@@ -995,7 +1017,7 @@ function addStudyButton(parent, title, request, apply, isQuestion = false) {
     }
     status.textContent = 'Получаю результат…';
     try {
-      const result = await request();
+      const result = await request(message => { status.textContent = message; });
       if (!result.ok) throw Error(result.error);
       apply(result.data);
       status.textContent = result.notice || (result.cached ? 'Сохранённая рекомендация ИИ' : 'Рекомендация ИИ');

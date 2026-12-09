@@ -544,7 +544,7 @@ class Bridge:
                 pdf = self.student_sections.lesson_pdf(url)
             context = {"discipline": course, "topic": f"{number}. {title}", "specialty": student["specialty"],
                        "assignment": instructions}
-            tasks = self._study_ai.direct(config["key"], "assignment", (context, pdf))
+            tasks = self._study_ai.assignment(config["key"], context, pdf)
             numbered = set(re.findall(r"(?im)(?:^|\n)\s*задание\s+(\d+)", instructions))
             if (not isinstance(tasks, list) or not 1 <= len(tasks) <= 30
                     or (numbered and len(tasks) != len(numbered))

@@ -126,7 +126,24 @@ class StudyAI:
     def __init__(self, path):
         self.path = path
         self.lock = threading.Lock()
-        self.cooldown_until = {"question": 0, "summary": 0}
+        self.cooldown_until = {"question": 0, "summary": 0, "assignment": 0}
+
+    def _timed_request(self, key, kind, payload):
+        cooldown = {"quiz": "question", "pdf_topics": "summary"}.get(kind, kind)
+        now = time.monotonic()
+        remaining = math.ceil(self.cooldown_until[cooldown] - now)
+        if remaining > 0:
+            raise AIError(f"До следующего запроса осталось {remaining} с.")
+        self.cooldown_until[cooldown] = now + 120
+        return self.direct(key, kind, payload)
+
+    def assignment(self, key, context, pdf):
+        if not self.lock.acquire(False):
+            raise AIError("Другой запрос ещё выполняется.")
+        try:
+            return self._timed_request(key, "assignment", (context, pdf))
+        finally:
+            self.lock.release()
 
     @staticmethod
     def direct(key, kind, payload):
@@ -164,12 +181,13 @@ class StudyAI:
             url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent"
             body = {"systemInstruction": {"parts": [{"text": prompt}]},
                     "contents": [{"parts": input_parts}], "generationConfig": generation}
-            delays = (0, 3, 9) if kind == "assignment" else (0,)
+            delays = (0, 3, 9) if kind in {"assignment", "pdf_topics"} else (0,)
+            read_timeout = 300 if kind == "pdf_topics" else 150 if attachments or kind == "quiz" else 45
             for attempt, delay in enumerate(delays, 1):
                 if delay:
                     time.sleep(delay)
                 response = requests.post(url, headers={"x-goog-api-key": key}, json=body,
-                                         timeout=(7, 150 if attachments or kind == "quiz" else 45),
+                                         timeout=(7, read_timeout),
                                          allow_redirects=False)
                 if response.status_code != 503 or attempt == len(delays):
                     break
@@ -183,6 +201,8 @@ class StudyAI:
                     if kind == "assignment":
                         raise AIError("Gemini временно недоступен (503). После трёх попыток черновик не создан. "
                                       "Попробуйте позже.")
+                    if kind == "pdf_topics":
+                        raise AIError("Gemini временно недоступен (503). После трёх попыток выжимка не создана.")
                     raise AIError("503 — сервер Gemini не отвечает. Повторите попытку позже.")
                 if response.status_code in (400, 401, 403, 404):
                     try:
@@ -288,12 +308,11 @@ class StudyAI:
                 if batch:
                     if config.get("mode") != "gemini" or not config.get("key"):
                         raise AIError("Выберите сохранённый ключ Gemini в настройках ИИ.")
-                    now = time.monotonic()
-                    remaining = math.ceil(self.cooldown_until["question"] - now)
-                    if remaining > 0:
-                        raise AIError(f"До следующего запроса ИИ осталось {remaining} с.")
-                    self.cooldown_until["question"] = now + 60
-                    response = self.direct(config["key"], "pdf_topics", batch)
+                    try:
+                        response = self._timed_request(config["key"], "pdf_topics", batch)
+                    except requests.exceptions.ReadTimeout:
+                        logger.warning("gemini_timeout kind=pdf_topics")
+                        raise AIError("Gemini не ответил за 5 минут. Попробуйте создать выжимку позже.") from None
                     expected = {item[0] for item in batch}
                     if not isinstance(response, list) or len(response) != len(expected):
                         raise AIError("Gemini не вернул отдельный результат для каждой подтемы.")
@@ -328,7 +347,6 @@ class StudyAI:
             return {"ok": False, "error": "Материал превышает лимит обработки."}
         if kind == "quiz" and (not isinstance(payload.get("questions"), list) or not 1 <= len(payload["questions"]) <= 200):
             return {"ok": False, "error": "В одном запросе можно проверить до 200 вопросов."}
-        cooldown = "question" if kind == "quiz" else kind
         key = hashlib.sha256(json.dumps([user, kind, scope, raw]).encode()).hexdigest()
         if not cached_only and not self.lock.acquire(False):
             return {"ok": False, "error": "Другой запрос ещё выполняется."}
@@ -346,12 +364,7 @@ class StudyAI:
                 secret = (config or {}).get("key")
                 if not secret:
                     return {"ok": False, "error": "Добавьте ключ Gemini в Настройки → API для ИИ."}
-                now = time.monotonic()
-                remaining = math.ceil(self.cooldown_until[cooldown] - now)
-                if remaining > 0:
-                    return {"ok": False, "error": f"До следующего запроса осталось {remaining} с."}
-                self.cooldown_until[cooldown] = now + (60 if cooldown == "question" else 4)
-                data = self.direct(secret, kind, cache_payload if kind == "quiz" else payload)
+                data = self._timed_request(secret, kind, cache_payload if kind == "quiz" else payload)
                 if kind == "question":
                     ids = {row["id"] for row in payload["options"]}
                     if not isinstance(data, list) or not data or len(data) != len(set(data)) or any(type(i) is not int or i not in ids for i in data):
