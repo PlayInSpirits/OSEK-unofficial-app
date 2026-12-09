@@ -1,13 +1,12 @@
 """Text extraction for the online document check."""
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
-import re
 from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
 
 import pypdfium2
-
 
 MAX_FILE = 80 * 1024 * 1024
 MAX_TEXT = 2_000_000

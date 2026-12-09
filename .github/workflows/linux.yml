@@ -1,0 +1,32 @@
+name: OSEK Linux CI
+
+on:
+  push:
+    branches: [codex/linux]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    if: github.repository == 'PlayInSpirits/OSEK-unofficial-app' && github.ref == 'refs/heads/codex/linux'
+    runs-on: [self-hosted, Linux, X64, osek-release]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Rust in the runner
+        run: rustup toolchain install stable --profile minimal --component rustfmt --no-self-update
+      - name: Check Rust components
+        run: |
+          cargo +stable fmt --manifest-path rust/Cargo.toml --check
+          cargo +stable test --locked --manifest-path rust/Cargo.toml
+          cargo +stable build --locked --release --manifest-path rust/Cargo.toml
+      - name: Check remaining desktop code
+        run: |
+          /usr/bin/python -m venv --system-site-packages "$RUNNER_TEMP/osek-venv"
+          "$RUNNER_TEMP/osek-venv/bin/python" -m pip install -r requirements.txt
+          "$RUNNER_TEMP/osek-venv/bin/python" -m unittest discover -s tests -v
+          node --check web/app.js

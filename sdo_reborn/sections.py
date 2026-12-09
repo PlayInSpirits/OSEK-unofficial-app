@@ -1,5 +1,6 @@
 """Read the student-facing sections without running the site's JavaScript."""
 
+import json
 import re
 import time
 from dataclasses import asdict
@@ -10,10 +11,10 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
 from bs4 import BeautifulSoup
 from bs4.element import NavigableString
 
-from .activity_forms import ActivityForms, UPLOAD_MODULES
+from .activity_forms import UPLOAD_MODULES, ActivityForms
 from .client import SDOError, parse_events, safe_url
 from .library import LIBRARY_HOST, WebinarLibrary, public_url
-
+from .platforms import content_cache
 
 PROGRAM_ACTIONS = {
     "documents": "docs",
@@ -76,13 +77,13 @@ def quiz_result_details(soup, history):
     headers = [cell.get_text(" ", strip=True).casefold() for cell in rows[0].find_all(["td", "th"], recursive=False)] if rows else []
     number = r"(\d+(?:[.,]\d+)?)"
     ratio = rf"{number}\s*(?:/|из)\s*{number}"
-    threshold = re.search(r"Проходная оценка\s*:\s*" + ratio, text, re.I)
-    grade = re.search(r"(?:Высшая оценка|Итоговая оценка|Ваша оценка)\s*:\s*" + ratio, text, re.I)
+    threshold = re.search(r"Проходная оценка\s*:\s*" + ratio, text, re.IGNORECASE)
+    grade = re.search(r"(?:Высшая оценка|Итоговая оценка|Ваша оценка)\s*:\s*" + ratio, text, re.IGNORECASE)
     value = lambda raw: Decimal(raw.replace(",", "."))
     if grade:
         earned, maximum = map(value, grade.groups())
     else:
-        column = next((i for i, label in enumerate(headers) if re.match(r"Оценка\s*(?:/|из)", label, re.I)), None)
+        column = next((i for i, label in enumerate(headers) if re.match(r"Оценка\s*(?:/|из)", label, re.IGNORECASE)), None)
         maximum_match = re.search(number, headers[column]) if column is not None else None
         marks = []
         if maximum_match:
@@ -92,7 +93,7 @@ def quiz_result_details(soup, history):
                     mark = re.fullmatch(number, cells[column].get_text(strip=True))
                     if mark:
                         marks.append(value(mark[1]))
-        if not marks or (len(marks) != 1 and not re.search(r"Метод оценивания\s*:\s*Высшая оценка", text, re.I)):
+        if not marks or (len(marks) != 1 and not re.search(r"Метод оценивания\s*:\s*Высшая оценка", text, re.IGNORECASE)):
             return []
         earned, maximum = max(marks), value(maximum_match[1])
     fmt = lambda n: f"{n:.2f}".replace(".", ",")
@@ -103,12 +104,12 @@ def quiz_result_details(soup, history):
             passed = earned * scale >= required * maximum
             facts.append("Тест: сдан" if passed else "Тест: не сдан")
             if not passed:
-                limit = re.search(r"(?:Разрешено попыток|Попыток разрешено|Количество попыток)\s*:\s*(\d+|не ограничено|неограниченно)", text, re.I)
+                limit = re.search(r"(?:Разрешено попыток|Попыток разрешено|Количество попыток)\s*:\s*(\d+|не ограничено|неограниченно)", text, re.IGNORECASE)
                 state_column = headers.index("состояние") if "состояние" in headers else None
                 completed = 0
                 for row in rows[1:] if state_column is not None else []:
                     cells = row.find_all(["td", "th"], recursive=False)
-                    if len(cells) > state_column and re.match(r"Заверш", cells[state_column].get_text(strip=True), re.I):
+                    if len(cells) > state_column and re.match(r"Заверш", cells[state_column].get_text(strip=True), re.IGNORECASE):
                         completed += 1
                 if completed:
                     facts.append(f"Попыток: {completed}" + (f" из {limit[1]}" if limit else " · лимит не указан"))
@@ -133,7 +134,7 @@ def project_content(node, base):
         return str(node) if type(node) is NavigableString else ""
     if (node.name in IGNORED_TAGS or node.has_attr("hidden")
             or node.get("aria-hidden") == "true"
-            or re.search(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b", node.get("style", ""), re.I)):
+            or re.search(r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b", node.get("style", ""), re.IGNORECASE)):
         return ""
     classes = set(node.get("class", []))
     if {"sr-only", "accesshide", "course-content"}.intersection(classes):
@@ -167,9 +168,10 @@ def project_content(node, base):
                     attrs["href"] = url
             except (SDOError, ValueError):
                 attrs.clear()
-    if node.name in {"img", "video", "audio", "source"} and node.get("src"):
+    source = node.get("src") or (node.get("data-src") if node.name in {"video", "audio", "source"} else None)
+    if node.name in {"img", "video", "audio", "source"} and source:
         try:
-            src = urljoin(base, node["src"])
+            src = urljoin(base, source)
             parsed = urlparse(src)
             if node.name == "img":
                 if len(src) <= 8_000_000 and INLINE_IMAGE.fullmatch(src):
@@ -182,6 +184,23 @@ def project_content(node, base):
                 return ""
         except (SDOError, ValueError):
             return ""
+    if node.name == "video" and not attrs.get("src") and node.get("data-setup"):
+        try:
+            setup = json.loads(node["data-setup"])
+        except (ValueError, TypeError):
+            setup = {}
+        sources = setup.get("sources") if isinstance(setup, dict) else None
+        for file in sources if isinstance(sources, list) else []:
+            if not isinstance(file, dict) or not isinstance(file.get("src"), str):
+                continue
+            try:
+                media = urlparse(urljoin(base, file["src"]))
+                if media.scheme == "https" and media.hostname in MEDIA_HOSTS and media.port is None:
+                    children.append({"tag": "source", "attrs": {"src": media.geturl()}, "children": []})
+            except ValueError:
+                continue
+    if node.name == "source" and node.get("type") in {"video/mp4", "video/webm", "audio/mpeg", "application/vnd.apple.mpegurl"}:
+        attrs["type"] = node["type"]
     if node.name == "img":
         attrs["alt"] = node.get("alt", "")
     if node.name in {"td", "th"}:
@@ -218,6 +237,31 @@ class StudentSections:
         self.meeting_subscriptions = {}
         self.forms = ActivityForms(client)
         self.library = WebinarLibrary(client, project_content)
+
+    def start_program(self, program):
+        if not any(item["id"] == program for item in self.programs()):
+            raise SDOError("Учебная программа не найдена")
+        self.client.start_program(program)
+        self._curriculum.pop(program, None)
+        self.home = None
+        self._programs = None
+
+    def sign_student_card(self, program):
+        if not any(item["id"] == program for item in self.programs()):
+            raise SDOError("Учебная программа не найдена")
+        self.client.sign_student_card(program)
+        self._curriculum.pop(program, None)
+        self.home = None
+        self._programs = None
+
+    def validate_activity_attachments(self, token, count=0):
+        limit = self.forms.upload_limit(token)
+        if limit is not None:
+            if limit <= 0:
+                raise SDOError("Все места для вложений заняты")
+            if count > limit:
+                raise SDOError(f"Можно выбрать не больше {limit} файлов")
+        return limit
 
     def curriculum(self, program):
         cached = self._curriculum.get(program)
@@ -381,8 +425,6 @@ class StudentSections:
         if urlparse(url).path == "/mod/gbooks/view.php":
             book = soup.select_one("#wowbook")
             pages = book.select('img[src*="/mod_gbooks/pages/"]') if book else []
-            if not pages:
-                raise SDOError("СДО не вернула страницы электронной книги")
             for number, image in enumerate(pages, 1):
                 image["alt"] = f"Страница {number}"
             blocks = []
@@ -393,6 +435,8 @@ class StudentSections:
                     blocks.append({"tag": "a", "attrs": {"href": safe_url(pdf_url)}, "children": ["Просмотреть PDF"]})
                     break
             blocks.extend(project_content(image, url) for image in pages)
+            if not blocks:
+                raise SDOError("СДО не вернула страницы электронной книги")
             return blocks
         blocks = soup.select(SECTION_SELECTORS["material"])
         blocks = [block for block in blocks if not block.find_parent(attrs={"role": "main"})]
@@ -404,10 +448,10 @@ class StudentSections:
                 if not urlparse(src).path.startswith("/pluginfile.php/"):
                     raise SDOError("СДО вернула неизвестный адрес файла материала")
                 if urlparse(src).path.lower().endswith(".pdf"):
-                    result.append({"tag": "a", "attrs": {"href": src}, "children": ["Просмотреть PDF"]})
+                    result.append({"tag": "a", "attrs": {"href": src}, "children": ["Просмотреть PDF"], "embeddedPdf": src})
                     continue
                 response = self.client._request("GET", src)
-                mime = response.headers.get("Content-Type", "").split(";")[0].strip()
+                mime = getattr(response, "headers", {}).get("Content-Type", "").split(";")[0].strip()
                 if mime != "text/html" or urlparse(response.url).path == "/login/index.php":
                     raise SDOError("СДО не вернула HTML содержимое материала")
                 document = BeautifulSoup(response.text, "html.parser")
@@ -578,7 +622,10 @@ class StudentSections:
                     raise SDOError("СДО не подтвердила подписку. Откройте мероприятие заново.")
         return {"subscribed": subscribed}
 
-    def read(self, section, program="", material_url=""):
+    def lesson_pdf(self, url):
+        return self.files.lesson_pdf(url, lambda: self.read("material", "", url))
+
+    def read(self, section, program="", material_url="", prefer_local_pdf=False):
         if section == "teacher":
             url = safe_url(material_url)
             if urlparse(url).path != "/user/profile.php":
@@ -615,11 +662,36 @@ class StudentSections:
             if parsed.path != "/" or query.get("action") != ["bbb_calendar"] or set(query) - {"action", "time", "view"}:
                 raise SDOError("Некорректная ссылка календаря вебинаров")
         if section == "material":
+            static_paths = {f"/mod/{name}/view.php" for name in ("page", "book", "nwresource", "gbooks", "resource")}
+            query = parse_qs(parsed.query)
+            identity = {key: values for key, values in query.items() if key != "forceview"}
+            cacheable = parsed.path in static_paths and set(identity) <= {"id", "chapterid", "cmid"}
+            canonical = parsed._replace(query=urlencode(sorted(identity.items()), doseq=True), fragment="").geturl()
+            if prefer_local_pdf and parsed.path.startswith("/mod/") and self.files.cached_lesson_pdf(canonical):
+                return {"localLessonPdf": canonical, "blocks": [], "url": url}
+            cached = content_cache.entry(self.client.username, "lesson", canonical) if cacheable and self.client.username else None
+            if cached:
+                saved = content_cache.read(cached, 2_000_000)
+                if saved:
+                    try:
+                        return json.loads(saved)
+                    except (ValueError, UnicodeError):
+                        pass
             response = self.client._authenticated_response(url, headers={"Cache-Control": "no-cache, no-store"})
+            if getattr(response, "headers", {}).get("Content-Type", "").split(";", 1)[0].lower() == "application/pdf":
+                return {"title": "", "blocks": [{"tag": "a", "attrs": {"href": safe_url(response.url)},
+                                                 "children": ["PDF"], "embeddedPdf": safe_url(response.url)}],
+                        "forms": [], "url": url}
             soup = BeautifulSoup(response.text, "html.parser")
             if urlparse(response.url).path == "/message/index.php":
                 return {"blocks": [], "contact": self.student_contact(response.url)}
-            return self._material(response.url, soup)
+            result = self._material(response.url, soup)
+            resolved = urlparse(response.url)
+            if cached and resolved.path in static_paths and not result["forms"] and result["blocks"]:
+                snapshot = json.dumps(result, ensure_ascii=False).encode()
+                if len(snapshot) <= 2_000_000 and b"sesskey" not in snapshot.lower():
+                    content_cache.store(cached, snapshot)
+            return result
         soup = BeautifulSoup(self.client._get(url), "html.parser")
         if section == "profile":
             return self._profile(soup, url)

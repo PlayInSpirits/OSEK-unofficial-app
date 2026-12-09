@@ -10,7 +10,10 @@ __pycache__/
 dist/
 build/
 *.spec
+!tools/osek_linux.spec
 *.log
 *.db
 *.sqlite*
 .env
+
+/rust/target/

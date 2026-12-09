@@ -1,0 +1,288 @@
+import json
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from bs4 import BeautifulSoup
+
+from sdo_reborn import app
+from sdo_reborn.activity_forms import ActivityForms
+from sdo_reborn.client import SDOClient, SDOError
+from sdo_reborn.document_check import read_document
+from sdo_reborn.documents import StudentFiles
+from sdo_reborn.sections import StudentSections, project_content
+from sdo_reborn.study_ai import StudyAI
+from sdo_reborn.summary_pdf import summary_pdf
+
+BASE = "https://sdo.i-spo.ru/mod/quiz/attempt.php"
+PDF = "https://sdo.i-spo.ru/pluginfile.php/12/resources/lecture.pdf"
+
+
+class LinuxRegressions(unittest.TestCase):
+    def test_static_topic_is_reused_per_account_but_quiz_reloads(self):
+        client = SDOClient()
+        self.addCleanup(client.close)
+        client.username = "student-one"
+        sections = StudentSections(client)
+        topic = "https://sdo.i-spo.ru/mod/page/view.php?id=17"
+        result = {"blocks": ["Текст"], "forms": []}
+
+        def response(url, **kwargs):
+            return SimpleNamespace(url=url, text="")
+
+        with (
+            TemporaryDirectory() as directory,
+            patch("sdo_reborn.platforms.content_cache.LOG_DIR", Path(directory)),
+            patch.object(client, "_authenticated_response", side_effect=response) as request,
+            patch.object(sections, "_material", return_value=result),
+        ):
+            self.assertEqual(sections.read("material", material_url=topic), result)
+            self.assertEqual(StudentSections(client).read("material", material_url=topic), result)
+            self.assertEqual(request.call_count, 1)
+            client.username = "student-two"
+            self.assertEqual(sections.read("material", material_url=topic), result)
+            sections.read("material", material_url=BASE)
+            sections.read("material", material_url=BASE)
+            self.assertEqual(request.call_count, 4)
+
+    def test_launcher_retargets_the_same_menu_entry(self):
+        from sdo_reborn.platforms.desktop import register_launcher
+
+        with TemporaryDirectory() as directory, patch.dict("os.environ", {"XDG_DATA_HOME": directory}):
+            root = Path(directory)
+            executable = root / "Первая папка" / "OSEK-Linux"
+            moved = root / "Вторая папка" / "OSEK-Linux"
+            icon = root / "icon.png"
+            register_launcher(executable, icon)
+            target = root / "applications" / "osek-launcher.desktop"
+            initial_mtime = target.stat().st_mtime_ns
+            register_launcher(executable, icon)
+            self.assertEqual(target.stat().st_mtime_ns, initial_mtime)
+            register_launcher(moved, icon)
+            self.assertEqual(list(target.parent.glob("*.desktop")), [target])
+            self.assertIn(f'Exec="{moved}"', target.read_text())
+
+    def test_start_program_invalidates_cached_curriculum_only_after_success(self):
+        client = SDOClient()
+        self.addCleanup(client.close)
+        section = StudentSections(client)
+        with (
+            patch.object(section, "programs", return_value=[{"id": "12"}]),
+            patch.object(SDOClient, "start_program") as start,
+            patch.object(SDOClient, "curriculum", side_effect=[[{"title": "До"}], [{"title": "После"}]]) as curriculum,
+        ):
+            self.assertEqual(section.curriculum("12"), [{"title": "До"}])
+            start.side_effect = SDOError("СДО недоступна")
+            with self.assertRaises(SDOError):
+                section.start_program("12")
+            self.assertEqual(section.curriculum("12"), [{"title": "До"}])
+            self.assertEqual(curriculum.call_count, 1)
+            start.side_effect = None
+            section.start_program("12")
+            self.assertEqual(section.curriculum("12"), [{"title": "После"}])
+            with self.assertRaises(SDOError):
+                section.start_program("99")
+            self.assertEqual(start.call_count, 2)
+
+    def test_activity_attachment_validation_rechecks_remaining_capacity(self):
+        section = StudentSections(SimpleNamespace())
+        with patch.object(ActivityForms, "upload_limit", side_effect=[2, 1, 0]):
+            self.assertEqual(section.validate_activity_attachments("form"), 2)
+            with self.assertRaisesRegex(SDOError, "не больше 1"):
+                section.validate_activity_attachments("form", 2)
+            with self.assertRaisesRegex(SDOError, "Все места"):
+                section.validate_activity_attachments("form")
+
+    def test_start_program_reads_a_fresh_link_without_exposing_its_token(self):
+        client = SDOClient()
+        self.addCleanup(client.close)
+        with patch.object(client, "_get", side_effect=[
+            '<a href="/?pid=12&amp;start=old">Начать обучение</a>',
+            '<a href="/?pid=12&amp;start=fresh">Начать обучение</a>',
+            '<div>Дисциплины</div>',
+        ]) as get:
+            self.assertEqual(client.curriculum("12"), [
+                {"title": "Начать обучение", "url": "", "start_program": "12"},
+            ])
+            client.start_program("12")
+            self.assertEqual(get.call_args.args, ("https://sdo.i-spo.ru/?pid=12&start=fresh",))
+            self.assertNotIn("12", client._program_starts)
+
+    def test_start_program_rejects_foreign_links_and_missing_actions(self):
+        client = SDOClient()
+        self.addCleanup(client.close)
+        for html in ('<a href="https://example.com/">Начать обучение</a>', '<div>Нет действия</div>'):
+            with self.subTest(html=html), patch.object(client, "_get", return_value=html) as get:
+                with self.assertRaises(SDOError):
+                    client.start_program("12")
+                get.assert_called_once_with("/?pid=12")
+
+    def test_prefetch_keeps_install_separate_and_failed_install_can_be_retried(self):
+        bridge = app.Bridge()
+        self.addCleanup(bridge.client.close)
+        quit_app = self.enterContext(patch.object(bridge, "_quit"))
+        self.enterContext(patch.object(app, "update_error", return_value=""))
+        release = {"ok": True, "version": "0.72.0"}
+        ready = {**release, "ready": True}
+        with (
+            patch.object(app, "check_release", return_value=release),
+            patch.object(app, "download_release", return_value=ready) as download,
+            patch.object(app, "install_release", side_effect=[
+                {"ok": False, "error": "Ошибка"},
+                {"ok": True},
+            ]) as install,
+        ):
+            self.assertTrue(bridge.refresh_update(background=True)["ready"])
+            download.assert_called_once_with(release)
+            install.assert_not_called()
+            self.assertFalse(bridge.install_update()["ok"])
+            self.assertTrue(bridge.check_for_update()["ready"])
+            self.assertTrue(bridge.install_update()["ok"])
+            quit_app.assert_called_once_with()
+            self.assertEqual(bridge.check_for_update(), {"working": True})
+
+    def test_filters_untrusted_content_and_keeps_college_links(self):
+        soup = BeautifulSoup(
+            '<div><script>hidden script</script><span hidden>hidden widget</span>'
+            '<a href="https://example.com/">foreign</a>'
+            '<a href="javascript:alert(1)">unsafe</a>'
+            '<a href="/course/view.php?id=8" onclick="blocked()">course</a>'
+            '<a href="/mod/quiz/view.php?sesskey=secret">token link</a></div>',
+            "html.parser",
+        )
+        projected = json.dumps(project_content(soup.div, BASE))
+        self.assertIn("https://sdo.i-spo.ru/course/view.php?id=8", projected)
+        for forbidden in ("script", "hidden widget", "example.com", "javascript:", "sesskey", "onclick"):
+            self.assertNotIn(forbidden, projected)
+
+    def test_forms_keep_private_fields_away_from_the_ui_and_skip_foreign_targets(self):
+        form = (
+            '<form method="post" action="{action}"><input type="hidden" name="sesskey" value="private">'
+            '<input type="radio" name="answer" value="yes"><button>Отправить</button></form>'
+        )
+        soup = BeautifulSoup(
+            '<main id="region-main">' + form.format(action="https://example.com/mod/quiz/processattempt.php")
+            + form.format(action="/mod/quiz/processattempt.php") + "</main>", "html.parser",
+        )
+        client = SimpleNamespace()
+        forms = ActivityForms(client)
+        descriptions = forms.describe(soup, BASE, project_content)
+        self.assertEqual(len(descriptions), 1)
+        self.assertNotIn("private", json.dumps(descriptions))
+        with self.assertRaises(SDOError):
+            forms.submit(descriptions[0]["token"], 0, {"answer": "invalid"}, [])
+
+    def test_book_page_is_saved_and_reused_by_new_viewer(self):
+        image = "https://sdo.i-spo.ru/pluginfile.php/7/mod_gbooks/pages/1.png"
+        with (
+            TemporaryDirectory() as directory,
+            patch("sdo_reborn.platforms.content_cache.LOG_DIR", Path(directory)),
+            patch.object(StudentFiles, "_download", return_value=bytes.fromhex(
+                "89504e470d0a1a0a0000000d4948445200000001000000010804000000b51c0c02"
+                "0000000b4944415478da6364f80f00010501012718e3660000000049454e44ae426082"
+            )) as download,
+        ):
+            first = StudentFiles(SimpleNamespace(username="alice")).image(image)
+            second = StudentFiles(SimpleNamespace(username="alice")).image(image)
+            self.assertEqual(second, first)
+            self.assertTrue(first.startswith("data:image/png;base64,"))
+            download.assert_called_once()
+            self.assertEqual(len(list(Path(directory).glob("content-cache/*/image/*"))), 1)
+
+    def test_pdf_is_reused_after_reopening_but_never_shared_between_accounts(self):
+        content = summary_pdf("Материал", "История России")
+        with TemporaryDirectory() as cache, patch.dict("os.environ", {"XDG_CACHE_HOME": cache, "LOCALAPPDATA": cache}):
+            a = StudentFiles(SimpleNamespace(username="a"))
+            reopened = StudentFiles(SimpleNamespace(username="a"))
+            b = StudentFiles(SimpleNamespace(username="b"))
+            with patch.object(StudentFiles, "_download_pdf", return_value=content) as download:
+                self.assertEqual(a.pdf_document(PDF), content)
+                self.assertEqual(reopened.pdf_document(PDF), content)
+                download.assert_called_once_with(PDF, False)
+                self.assertEqual(len(list(Path(cache).rglob("*.pdf"))), 1)
+                self.assertEqual(b.pdf_document(PDF), content)
+                self.assertEqual(download.call_count, 2)
+
+    def test_book_only_images_are_all_cached_in_a_complete_pdf(self):
+        import io
+
+        from PIL import Image
+        from pypdfium2 import PdfDocument
+
+        from sdo_reborn.documents import data_url
+
+        url = "https://sdo.i-spo.ru/mod/gbooks/view.php?id=17"
+        pages = [f"https://sdo.i-spo.ru/pluginfile.php/7/mod_gbooks/pages/{index}.png" for index in range(3)]
+        blocks = [{"tag": "img", "attrs": {"src": page}, "children": []} for page in pages]
+        buffer = io.BytesIO()
+        Image.new("RGB", (10, 10), "white").save(buffer, "PNG")
+        image = data_url(buffer.getvalue(), "image/png")
+        with (
+            TemporaryDirectory() as directory,
+            patch("sdo_reborn.platforms.content_cache.LOG_DIR", Path(directory)),
+            patch.object(StudentFiles, "image", return_value=image) as load_image,
+        ):
+            first = StudentFiles(SimpleNamespace(username="alice"))
+            result = first.lesson_pdf(url, lambda: {"blocks": blocks})
+            with PdfDocument(result) as pdf:
+                self.assertEqual(len(pdf), 3)
+            self.assertEqual([call.args[0] for call in load_image.call_args_list], pages)
+            reopened = StudentFiles(SimpleNamespace(username="alice"))
+            self.assertEqual(reopened.lesson_pdf(url + "&forceview=1", lambda: self.fail("Requested SDO")), result)
+
+    def test_topic_view_uses_word_pdf_before_requesting_sdo(self):
+        client = SDOClient()
+        self.addCleanup(client.close)
+        client.username = "alice"
+        topic = "https://sdo.i-spo.ru/mod/gbooks/view.php?id=17&lang=ru"
+        pdf = summary_pdf("Тема", "Полный материал", "")
+        link = {"tag": "a", "attrs": {"href": PDF}, "children": ["PDF"]}
+        with (
+            TemporaryDirectory() as directory,
+            patch("sdo_reborn.platforms.content_cache.LOG_DIR", Path(directory)),
+            patch.object(StudentFiles, "pdf_document", return_value=pdf),
+            patch.object(client, "_authenticated_response", side_effect=AssertionError("Requested SDO")),
+        ):
+            StudentFiles(client).lesson_pdf(topic, lambda: {"blocks": [link]})
+            files = StudentFiles(client)
+            sections = StudentSections(client, files)
+            variant = topic + "&forceview=1#page"
+            result = sections.read("material", material_url=variant, prefer_local_pdf=True)
+            self.assertEqual(result["localLessonPdf"], topic)
+            self.assertEqual(sections.lesson_pdf(result["localLessonPdf"]), pdf)
+            files._lesson_cache_path(topic).write_bytes(b"%PDF-1.4 truncated")
+            self.assertEqual(files.cached_lesson_pdf(topic), b"")
+
+    def test_saved_summary_reopens_after_restart_without_contacting_gemini_or_sdo(self):
+        topic = {"url": "https://sdo.i-spo.ru/mod/page/view.php?id=17", "title": "Тема", "pdfs": [PDF]}
+        text = "## Определение\nУчебный пример"
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(StudyAI, "direct", return_value=[
+                {"topicId": "topic-1", "markdown": text, "warning": ""},
+            ]) as gemini,
+            patch.object(StudentFiles, "_download_pdf", return_value=summary_pdf("Тема", text)) as download,
+            patch.dict("os.environ", {"XDG_CACHE_HOME": directory, "LOCALAPPDATA": directory}),
+        ):
+            path = Path(directory) / "study-ai.sqlite3"
+            files = StudentFiles(SimpleNamespace(username="alice"))
+            files.pdf_document(PDF)
+            StudyAI(path).topic_summaries("alice", [topic], {"mode": "gemini", "key": "fixture"},
+                                         StudentFiles(SimpleNamespace(username="alice")).pdf_document, "generate")
+            saved = StudyAI(path).topic_summaries("alice", [topic], {}, None, "cached")
+            self.assertEqual(saved, [{"index": 0, "markdown": text, "warning": ""}])
+            self.assertTrue(summary_pdf(topic["title"], saved[0]["markdown"]).startswith(b"%PDF-"))
+            self.assertEqual(StudyAI(path).topic_summaries("bob", [topic], {}, None, "cached"), [])
+            gemini.assert_called_once()
+            download.assert_called_once()
+
+    def test_document_reader_extracts_text_from_a_local_pdf(self):
+        content = summary_pdf("Материал", "История России")
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "lesson.pdf"
+            path.write_bytes(content)
+            document = read_document(path)
+            self.assertTrue(document.paginated)
+            self.assertIn("История России", document.parts[0])

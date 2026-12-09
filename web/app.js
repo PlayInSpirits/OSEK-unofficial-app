@@ -24,6 +24,30 @@ const imageObserver = new IntersectionObserver(entries => {
   }
 }, {rootMargin: '250px'});
 
+const readerAssets = new Map();
+let readerAssetBytes = 0;
+
+function rememberReaderAsset(key, value, bytes) {
+  if (readerAssets.has(key) || bytes > 16_000_000) return;
+  while (readerAssetBytes + bytes > 16_000_000) {
+    const oldest = readerAssets.keys().next().value;
+    readerAssetBytes -= readerAssets.get(oldest).bytes;
+    readerAssets.delete(oldest);
+  }
+  readerAssets.set(key, {value, bytes});
+  readerAssetBytes += bytes;
+}
+
+async function savedPdfPage(url, index, book = false) {
+  const key = `${book ? 'book' : 'pdf'}:${index}:${url}`;
+  if (readerAssets.has(key)) return readerAssets.get(key).value;
+  const account = accountVersion;
+  const api = window.pywebview.api;
+  const result = await (book ? api.lesson_pdf_page(url, index) : api.pdf_page(url, index));
+  if (result.ok && account === accountVersion) rememberReaderAsset(key, result, result.data.image.length);
+  return result;
+}
+
 function teacherPhoto(url, className = 'teacher-avatar') {
   const image = element('img', className);
   image.alt = '';
@@ -40,6 +64,7 @@ const sectionTitles = {
   library: 'Вебинары',
   news: 'Новости',
   profile: 'Профиль',
+  contacts: 'Контакты колледжа',
   material: 'Учебный материал',
 };
 const programSections = new Set(['documents', 'schedule', 'grades', 'official']);
@@ -66,6 +91,14 @@ const dayCache = new Map();
 let homeCacheOwner = '';
 let cachedPrograms = [];
 let cachedPanels = {};
+let cachedProfile = null;
+let nativeDrag = false;
+let lastSound = 0;
+function playInterfaceSound(name) {
+  if (!$('notification-sounds').checked || (name === 'navigation' && performance.now() - lastSound < 150)) return;
+  lastSound = performance.now();
+  new Audio(`sounds/${name}.wav`).play().catch(() => {});
+}
 let cacheTimer;
 function scheduleHomeCache() {
   if (!homeCacheOwner) return;
@@ -74,6 +107,7 @@ function scheduleHomeCache() {
     window.pywebview.api.save_home_cache?.(homeCacheOwner, {
       programs: cachedPrograms, plans: [...homePlanCache].slice(-20),
       progress: [...progressCache].slice(-100), days: [...dayCache].slice(-28), panels: cachedPanels,
+      profile: cachedProfile, dashboard: {courses: model.courses, profile: model.profile},
     }).catch(() => {});
   }, 250);
 }
@@ -159,12 +193,15 @@ async function getPrograms() {
 }
 
 function paintPrograms(selector, programs) {
-  for (const program of programs) {
-    const option = element('option', '', program.label || 'Программа ' + program.id);
-    option.value = program.id;
+  const selected = selector.value;
+  const unique = new Map(programs.map(program => [String(program.id), program]));
+  selector.replaceChildren(...Array.from(unique, ([id, program]) => {
+    const option = element('option', '', program.label || 'Программа ' + id);
+    option.value = id;
     option.selected = program.active;
-    selector.append(option);
-  }
+    return option;
+  }));
+  if (unique.has(selected)) selector.value = selected;
 }
 
 async function fillPrograms(selector) {
@@ -223,7 +260,9 @@ $('return-to-quiz').addEventListener('click', restoreQuiz);
 
 function showPage(page, program = '') {
   closeNavigation();
+  if (page !== 'resources') ++resourceVersion;
   logAction('tab', page);
+  if (homeCacheOwner) playInterfaceSound('navigation');
   if (!['resources', 'reader', 'course'].includes(page)) sessionStorage.setItem('osek-page', page);
   if (page !== 'reader') {
     if (quizSession) parkQuiz();
@@ -235,7 +274,6 @@ function showPage(page, program = '') {
   document.querySelectorAll('.page').forEach(node => node.classList.toggle('hidden', node.id !== 'page-' + page));
   document.querySelectorAll('.nav').forEach(node => node.classList.toggle('active', node.dataset.page === page || page === 'course' && node.dataset.page === 'courses'));
   document.querySelector('main.content').scrollTop = 0;
-  animateIn($('page-' + page));
   if (page === 'curriculum') loadCurriculum(program || $('nav-program').value);
   if (page === 'messages' && !messagesLoaded) loadConversations();
   if (page === 'settings') loadAISettings().catch(() => { $('ai-settings-status').textContent = 'Не удалось прочитать настройки ИИ.'; });
@@ -254,11 +292,16 @@ function internalLink(title, action) {
 async function loadCourseImage(image) {
   if (!image.isConnected) return;
   try {
-    const result = await window.pywebview.api.course_image(image.dataset.sdoImage);
+    const url = image.dataset.sdoImage;
+    const account = accountVersion;
+    const result = await window.pywebview.api.course_image(url);
     if (!result.ok) throw Error(result.error);
+    if (account !== accountVersion) return;
+    if (url.includes('/mod_gbooks/pages/')) rememberReaderAsset(url, result.data, result.data.length);
     if (image.isConnected) image.src = result.data;
   } catch (error) {
-    image.title = error.message;
+    if (!image.isConnected) return;
+    image.replaceWith(element('p', 'muted', error.message || 'Не удалось открыть изображение.'));
   }
 }
 
@@ -268,8 +311,12 @@ function renderSourceNode(value, follow = openMaterial) {
   for (const [key, data] of Object.entries(value.attrs)) {
     if (key === 'href') continue;
     if (key === 'src' && value.tag === 'img' && new URL(data).pathname.startsWith('/pluginfile.php/')) {
-      node.dataset.sdoImage = data;
-      imageObserver.observe(node);
+      const cached = readerAssets.get(data);
+      if (cached) node.src = cached.value;
+      else {
+        node.dataset.sdoImage = data;
+        imageObserver.observe(node);
+      }
       continue;
     }
     node.setAttribute(key, data);
@@ -287,7 +334,39 @@ function renderSourceNode(value, follow = openMaterial) {
     });
   }
   node.append(...value.children.map(child => renderSourceNode(child, follow)));
-  return node;
+  return value.tag === 'video' ? renderLectureVideo(node) : node;
+}
+
+function renderLectureVideo(video) {
+  const box = element('div', 'lecture-video');
+  const status = element('p', 'muted', 'Видео готовится к воспроизведению.');
+  status.setAttribute('role', 'status');
+  const expand = element('button', 'ghost', 'На весь экран');
+  expand.type = 'button';
+  const dialog = element('dialog', 'lecture-fullscreen');
+  const close = element('button', 'ghost', 'Выйти из полноэкранного режима');
+  close.type = 'button';
+  close.onclick = () => dialog.close();
+  dialog.addEventListener('close', () => box.prepend(video));
+  dialog.append(close);
+  expand.onclick = async () => {
+    try {
+      if (video.requestFullscreen) {
+        await video.requestFullscreen();
+        return;
+      }
+    } catch { /* The embedded player may not expose native fullscreen. */ }
+    dialog.prepend(video);
+    dialog.showModal();
+  };
+  video.addEventListener('loadstart', () => { status.textContent = 'Загружаю видеолекцию…'; });
+  video.addEventListener('loadedmetadata', () => { status.textContent = ''; });
+  video.addEventListener('error', () => { status.textContent = 'Видео недоступно во встроенном плеере.'; });
+  video.querySelectorAll('source').forEach(source => source.addEventListener('error', () => {
+    if (!video.duration) status.textContent = 'Видео недоступно во встроенном плеере.';
+  }));
+  box.append(video, expand, status, dialog);
+  return box;
 }
 
 async function showResource(section, title = '', url = '', program = '') {
@@ -308,24 +387,33 @@ async function showResource(section, title = '', url = '', program = '') {
     else if (section === 'library') renderLibrary(data);
     else appendBlocks(content, data.blocks);
   };
+  if (section === 'contacts') {
+    $('resource-program-label').classList.add('hidden');
+    $('resource-status').textContent = '';
+    content.replaceChildren();
+    renderCollegeContacts();
+    return;
+  }
   let cached;
-  content.replaceChildren();
   $('resource-status').textContent = serverLoading;
   const needsProgram = programSections.has(section);
   const selector = $('resource-program');
   $('resource-program-label').classList.toggle('hidden', !needsProgram);
   try {
     if (needsProgram && !selector.options.length) {
+      content.replaceChildren();
       await fillPrograms(selector);
       if (version !== resourceVersion) return;
     }
     if (needsProgram && program) selector.value = program;
     const key = section !== 'material' ? JSON.stringify([section, needsProgram ? selector.value : '', url,
       section === 'library' ? [libraryPage, libraryQuery] : null]) : null;
-    cached = key && sectionCache.get(key);
+    cached = section === 'profile' ? cachedProfile : key && sectionCache.get(key);
     if (cached) {
       paint(cached);
-      $('resource-status').textContent = 'Обновляю данные…';
+      $('resource-status').textContent = section === 'profile' ? '' : 'Обновляю данные…';
+    } else {
+      content.replaceChildren();
     }
     const api = window.pywebview.api;
     const result = section === 'library'
@@ -334,6 +422,7 @@ async function showResource(section, title = '', url = '', program = '') {
     if (version !== resourceVersion) return;
     if (!result.ok) throw Error(result.error);
     $('resource-status').textContent = '';
+    if (section === 'profile') rememberProfile(result.data);
     if (key) {
       sectionCache.set(key, result.data);
       if (sectionCache.size > 24) sectionCache.delete(sectionCache.keys().next().value);
@@ -341,7 +430,7 @@ async function showResource(section, title = '', url = '', program = '') {
     if (!cached || JSON.stringify(cached) !== JSON.stringify(result.data)) paint(result.data);
   } catch (error) {
     if (version === resourceVersion) $('resource-status').textContent =
-      cached ? 'Не удалось обновить. Показаны последние загруженные данные.' : error.message;
+      cached ? (section === 'profile' ? '' : 'Не удалось обновить. Показаны последние загруженные данные.') : error.message;
   }
 }
 
@@ -367,7 +456,10 @@ function openMaterial(url, title, reference = null) {
 }
 
 function syncCourseReference(reference) {
-  if (courseReference === reference) return;
+  if (courseReference === reference) {
+    if (reference) renderReferenceTopics();
+    return;
+  }
   ++referenceVersion;
   courseReference = reference;
   $('reader-layout').classList.toggle('reader-split', Boolean(reference));
@@ -385,7 +477,7 @@ const pendingReferenceSections = new Set();
 
 function syncReferenceSection(section) {
   const pending = pendingReferenceSections.has(section.dataset.summarySection);
-  section.querySelectorAll('button').forEach(button => { button.disabled = pending; });
+  section.querySelectorAll('button').forEach(button => { button.disabled = pending || button.dataset.summaryReady === 'true'; });
   section.setAttribute('aria-busy', String(pending));
 }
 
@@ -399,13 +491,21 @@ function renderReferenceTopics() {
   let topics = [];
   function finishSection() {
     if (!section.firstChild) return;
-    if (topics.length) {
+    const reader = readerHistory.at(-1);
+    const testOpen = reader && new URL(reader.originalUrl || reader.url).pathname.startsWith('/mod/quiz/');
+    if (topics.length && testOpen) {
       const actions = element('div', 'reference-module-actions');
       section.querySelector('.reference-topic').before(actions);
       const sectionKey = JSON.stringify(topics.map(topic => topic.url));
       const sectionTopics = topics;
       section.dataset.summarySection = sectionKey;
-      addStudyButton(actions, 'Создать выжимку материалов колледжа в этом разделе', async () => {
+      const markReady = ready => {
+        if (!ready) return;
+        button.dataset.summaryReady = 'true';
+        button.textContent = 'Выжимка раздела сохранена';
+        syncReferenceSection(section);
+      };
+      const button = addStudyButton(actions, 'Создать выжимку материалов колледжа в этом разделе', async () => {
         if (pendingReferenceSections.size) return {ok: false, error: 'Другой раздел уже обрабатывается.'};
         pendingReferenceSections.add(sectionKey);
         syncReferenceSection(actions.parentElement);
@@ -415,7 +515,13 @@ function renderReferenceTopics() {
           pendingReferenceSections.delete(sectionKey);
           content.querySelectorAll('[data-summary-section]').forEach(syncReferenceSection);
         }
-      }, () => {});
+      }, markReady);
+      const account = accountVersion;
+      window.pywebview.api.study_pdf_topics(sectionTopics, 'cached').then(result => {
+        if (account === accountVersion && section.isConnected && result.ok) {
+          markReady(result.data.filter(item => item.markdown).length === sectionTopics.length);
+        }
+      }).catch(() => {});
       syncReferenceSection(section);
     }
     content.append(section);
@@ -428,7 +534,7 @@ function renderReferenceTopics() {
       topics = [];
       continue;
     }
-    if (!item.url || isCourseActivity(item) || ['forum', 'askquest'].includes(item.kind)) continue;
+    if (!item.url || !/^тема\s+\d/i.test(item.title)) continue;
     const link = element('button', 'internal-link reference-topic-link', item.title);
     link.type = 'button';
     link.onclick = () => openReferenceMaterial(item.url, item.title);
@@ -473,7 +579,7 @@ async function generateSectionSummaries(topics) {
   const count = saved.size + generated.data.filter(item => item.markdown).length;
   const warning = generated.data.map(item => item.warning).filter(Boolean).join(' ');
   const notice = [`PDF-конспекты доступны: ${count} из ${topics.length}.`, warning].filter(Boolean).join(' ');
-  return {ok: count > 0, error: warning || 'Gemini не смог прочитать PDF.', notice};
+  return {ok: count > 0, data: count === topics.length, error: warning || 'Gemini не смог прочитать PDF.', notice};
 }
 
 async function resolveTopicPdfs(topic) {
@@ -481,7 +587,8 @@ async function resolveTopicPdfs(topic) {
   if (materialSection(topic.url) === 'pdf') return {...topic, pdfs: [topic.url]};
   const result = await window.pywebview.api.student_section('material', '', topic.url);
   if (!result.ok) throw Error(result.error);
-  return {...topic, pdfs: referencePdfLinks(result.data.blocks || [])};
+  const blocks = result.data.blocks || [];
+  return {...topic, pdfs: hasBookPages(blocks) ? [topic.url] : referencePdfLinks(blocks)};
 }
 
 function mountTopicSummary(content, topic) {
@@ -504,19 +611,21 @@ function mountTopicSummary(content, topic) {
   };
 }
 
-function streamReferencePdf(target, fetchPage, showError) {
-  const sentinel = element('div', 'summary-page-sentinel');
+function streamReferencePdf(target, fetchPage, showError, root = $('course-reference')) {
+  const sentinel = element('div', 'summary-page-sentinel muted', serverLoading);
+  sentinel.setAttribute('role', 'status');
   target.replaceChildren(sentinel);
   let index = 0;
   let loading = false;
   const observer = new IntersectionObserver(entries => {
     if (entries.some(entry => entry.isIntersecting)) loadPage();
-  }, {root: $('course-reference'), rootMargin: '0px 0px 300px'});
+  }, {root, rootMargin: '0px 0px 300px'});
   async function loadPage() {
     if (loading) return;
     observer.unobserve(sentinel);
     if (!sentinel.isConnected) return;
     loading = true;
+    sentinel.textContent = index === 0 ? serverLoading : 'Загружаю следующую страницу…';
     try {
       const result = await fetchPage(index);
       if (!sentinel.isConnected) return;
@@ -528,17 +637,25 @@ function streamReferencePdf(target, fetchPage, showError) {
       if (!sentinel.isConnected) return;
       sentinel.before(page);
       index += 1;
-      if (index < result.data.total) observer.observe(sentinel);
+      if (index < result.data.total) {
+        sentinel.textContent = '';
+        observer.observe(sentinel);
+      }
       else sentinel.remove();
     } catch (error) {
       if (!sentinel.isConnected) return;
-      showError(error.message);
+      showError(error.message, index);
       sentinel.remove();
     } finally {
       loading = false;
     }
   }
   loadPage();
+}
+
+function hasBookPages(blocks) {
+  return blocks.some(node => node && typeof node === 'object' &&
+    (node.tag === 'img' && node.attrs?.src?.includes('/mod_gbooks/pages/') || hasBookPages(node.children || [])));
 }
 
 function withoutReferencePdfLinks(blocks, links) {
@@ -571,28 +688,46 @@ async function openReferenceMaterial(url, title) {
     const blocks = result.data.blocks || [];
     const pdfLinks = section === 'pdf' ? [url] : referencePdfLinks(blocks);
     const topic = {url, title: result.data.title || title || 'Учебный материал', pdfs: []};
-    const openSummary = element('button', 'ghost study-ai-button', 'Открыть выжимку материала колледжа');
-    openSummary.type = 'button';
-    openSummary.disabled = true;
-    content.append(openSummary);
-    api.study_pdf_topics([topic], 'cached').then(cached => {
-      if (version !== referenceVersion || !cached.ok || !cached.data[0]?.markdown) return;
-      openSummary.disabled = false;
-      openSummary.onclick = () => {
-        ++referenceVersion;
-        content.replaceChildren(element('h3', '', topic.title));
-        mountTopicSummary(content, topic);
-        $('course-reference').scrollTop = 0;
-      };
-    }).catch(() => {});
+    const reading = readerHistory.at(-1);
+    if (reading && new URL(reading.originalUrl || reading.url).pathname.startsWith('/mod/quiz/')) {
+      const openSummary = element('button', 'ghost study-ai-button', 'Открыть выжимку материала колледжа');
+      openSummary.type = 'button';
+      openSummary.disabled = true;
+      content.append(openSummary);
+      api.study_pdf_topics([topic], 'cached').then(cached => {
+        if (version !== referenceVersion || !cached.ok || !cached.data[0]?.markdown) return;
+        openSummary.disabled = false;
+        openSummary.onclick = () => {
+          ++referenceVersion;
+          content.replaceChildren(element('h3', '', topic.title));
+          mountTopicSummary(content, topic);
+          $('course-reference').scrollTop = 0;
+        };
+      }).catch(() => {});
+    }
     const material = withoutReferencePdfLinks(blocks, new Set(pdfLinks));
-    appendBlocks(content, material, openReferenceMaterial);
-    if (!material.length && pdfLinks.length) {
-      for (const pdfUrl of pdfLinks) {
+    const book = hasBookPages(blocks);
+    const lessonUrl = result.data.localLessonPdf || (book || (
+      section === 'material' && !material.length && pdfLinks.length === 1
+    ) ? url : '');
+    const inline = lessonUrl ? [lessonUrl]
+      : material.length ? blocks.map(block => block.embeddedPdf).filter(Boolean) : pdfLinks;
+    if (!book) appendBlocks(content, withoutReferencePdfLinks(blocks, new Set(inline)), openReferenceMaterial);
+    if (inline.length) {
+      for (const pdfUrl of new Set(inline)) {
         const preview = element('div', 'study-summary');
         const status = element('p', 'muted study-ai-status');
         content.append(status, preview);
-        streamReferencePdf(preview, index => api.pdf_page(pdfUrl, index), error => { status.textContent = error; });
+        streamReferencePdf(preview, index => savedPdfPage(pdfUrl, index, Boolean(lessonUrl)), (error, index) => {
+          if (book && index === 0) {
+            preview.remove();
+            status.textContent = 'PDF недоступен. Загружаю страницы книги…';
+            appendBlocks(content, material, openReferenceMaterial);
+            content.querySelector('.reader-book-page img')?.addEventListener('load', () => { status.textContent = ''; }, {once: true});
+          } else {
+            status.textContent = error;
+          }
+        });
       }
     } else if (!material.length) {
       content.append(element('p', 'muted', 'СДО не вернула содержимое темы.'));
@@ -637,7 +772,7 @@ async function renderReader() {
   try {
     const api = window.pywebview.api;
     const result = reading.section === 'pdf'
-      ? await api.pdf_page(reading.url, reading.pdfIndex)
+      ? await savedPdfPage(reading.url, reading.pdfIndex)
       : await api.student_section(reading.section, '', reading.url, reading.section === 'material');
     if (version !== readerVersion) return;
     if (!result.ok) throw Error(result.error);
@@ -673,7 +808,35 @@ function paintReader(data, reading) {
       for (const block of data.blocks) rules.append(renderSourceNode(block));
       content.append(rules);
     } else {
-      appendBlocks(content, data.blocks);
+      const inline = new Set(data.blocks.map(block => block.embeddedPdf).filter(Boolean));
+      const pdfs = !data.forms?.length && path.startsWith('/mod/') &&
+        !activityModules.has(path.split('/')[2]) ? referencePdfLinks(data.blocks) : [];
+      const withoutPdf = pdfs.length ? withoutReferencePdfLinks(data.blocks, new Set(pdfs)) : data.blocks;
+      const preferBookPdf = hasBookPages(data.blocks);
+      const lessonUrl = data.localLessonPdf || (preferBookPdf || (
+        !withoutPdf.length && pdfs.length === 1
+      ) ? reading.originalUrl || reading.url : '');
+      if (lessonUrl) {
+        inline.clear();
+        inline.add(lessonUrl);
+      }
+      else if (!withoutPdf.length) pdfs.forEach(url => inline.add(url));
+      if (!lessonUrl) appendBlocks(content, inline.size ? withoutReferencePdfLinks(data.blocks, inline) : data.blocks);
+      for (const url of inline) {
+        const preview = element('div', 'study-summary');
+        content.append(preview);
+        streamReferencePdf(preview, index => savedPdfPage(url, index, Boolean(lessonUrl)), (error, index) => {
+          if (!content.contains(preview)) return;
+          if (preferBookPdf && index === 0) {
+            preview.remove();
+            appendBlocks(content, withoutPdf);
+            $('reader-status').textContent = 'PDF недоступен. Загружаю страницы книги…';
+            content.querySelector('.reader-book-page img')?.addEventListener('load', () => { $('reader-status').textContent = ''; }, {once: true});
+          } else {
+            $('reader-status').textContent = error;
+          }
+        }, document.querySelector('main.content'));
+      }
     }
     if (['/mod/quiz/view.php', '/mod/quiz/review.php', '/mod/quiz/summary.php'].includes(path)) {
       decorateQuizResults(content);
@@ -705,7 +868,7 @@ function paintReader(data, reading) {
       const retry = data.quizRetry && form.buttons.length === 1 && /пройти|повтор|новая попытка/i.test(form.buttons[0]);
       content.append(renderActivityForm(retry ? {...form, buttons: ['Пройти тест заново']} : form, reading));
     }
-    if (!data.blocks.length && !data.forms?.length) empty(content, 'СДО не вернула подробности.');
+    if (!content.hasChildNodes()) empty(content, 'СДО не вернула подробности.');
   }
 }
 
@@ -843,7 +1006,7 @@ function addStudyButton(parent, title, request, apply, isQuestion = false) {
         questionAIPending = false;
         syncQuestionAIButtons();
       } else {
-        button.disabled = false;
+        button.disabled = button.dataset.summaryReady === 'true';
       }
     }
   };
@@ -891,6 +1054,77 @@ function makeActivityWidget(widget) {
   return label;
 }
 
+function requestAssignmentProfile(values) {
+  const dialog = element('dialog', 'student-card-dialog');
+  const form = element('form');
+  form.method = 'dialog';
+  form.append(element('h2', '', 'Данные для титула'));
+  const inputs = {};
+  for (const [key, caption] of Object.entries({name:'ФИО', group:'Группа', specialty:'Специальность'})) {
+    const label = element('label', 'activity-field', caption);
+    const input = element('input');
+    input.value = values[key] || '';
+    input.required = true;
+    input.maxLength = 250;
+    label.append(input);
+    form.append(label);
+    inputs[key] = input;
+  }
+  const button = element('button', 'primary', 'Продолжить');
+  button.value = 'continue';
+  const cancel = element('button', 'ghost', 'Отмена');
+  cancel.type = 'button';
+  cancel.onclick = () => dialog.close();
+  form.append(button, cancel);
+  dialog.append(form);
+  document.body.append(dialog);
+  return new Promise(resolve => {
+    dialog.addEventListener('close', () => {
+      const result = dialog.returnValue === 'continue'
+        ? Object.fromEntries(Object.entries(inputs).map(([key, input]) => [key, input.value.trim()])) : null;
+      dialog.remove();
+      resolve(result);
+    }, {once: true});
+    dialog.showModal();
+  });
+}
+
+function assignmentDraftButton(reading, status) {
+  const number = reading.title.match(/(?:тем[аеуы]\s*)?(\d+(?:\.\d+)+)/i)?.[1];
+  const options = reading.reference?.topics || [];
+  const matches = number ? options.filter(item => item.title.match(/^тема\s+(\d+(?:\.\d+)+)/i)?.[1] === number) : [];
+  const button = element('button', 'ghost', 'Создать черновик Word с ИИ');
+  button.type = 'button';
+  button.disabled = matches.length !== 1;
+  if (button.disabled) button.title = 'Не удалось однозначно определить учебный материал по номеру темы.';
+  const instructions = $('reader-content').innerText.trim();
+  button.onclick = async () => {
+    const source = matches[0];
+    const account = accountVersion;
+    const topic = source.title.replace(/^тема\s+\d+(?:\.\d+)+[. :–-]*/i, '').trim() || source.title;
+    const args = [reading.reference.course.title, number, topic, source.title, source.url, instructions];
+    button.disabled = true;
+    status.textContent = 'Открываю материал темы и готовлю черновик…';
+    try {
+      const api = window.pywebview.api;
+      let result = await api.study_assignment_doc(...args);
+      if (result.profile && account === accountVersion && button.isConnected) {
+        const student = await requestAssignmentProfile(result.profile);
+        if (!student || account !== accountVersion || !button.isConnected) { status.textContent = ''; return; }
+        result = await api.study_assignment_doc(...args, student);
+      }
+      if (!result.ok) throw Error(result.error);
+      status.textContent = !result.saved ? 'Сохранение отменено.' : result.opened
+        ? 'Черновик сохранён и передан редактору Word.' : 'Черновик сохранён. Откройте его в редакторе Word.';
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  };
+  return button;
+}
+
 function renderActivityForm(data, reading) {
   const form = element('form', 'panel resource-block activity-form');
   const controls = element('fieldset');
@@ -925,6 +1159,10 @@ function renderActivityForm(data, reading) {
       remove.classList.add('hidden');
     };
     controls.append(pick, remove, selection);
+    if (activityModules.has(new URL(reading.url).pathname.split('/')[2]) &&
+        !new URL(reading.url).pathname.startsWith('/mod/quiz/')) {
+      controls.append(assignmentDraftButton(reading, status));
+    }
   }
   const quizQuestions = [];
   for (const group of data.groups) {
@@ -1038,6 +1276,7 @@ function renderActivityForm(data, reading) {
       if (version !== readerVersion) return;
       if (!result.ok) throw Error(result.error);
       paintReader(result.data, reading);
+      playInterfaceSound('confirm');
       $('reader-status').textContent = result.data.notice || 'СДО подтвердила действие.';
       document.querySelector('main.content').scrollTop = 0;
     } catch (error) {
@@ -1139,6 +1378,37 @@ function renderWebinars(data) {
   renderItems(list, items, 'event');
 }
 
+function contactList(contacts) {
+  const list = element('ul', 'contact-list');
+  for (const contact of contacts) {
+    const row = element('li');
+    if (contact.url) {
+      const link = element('a', 'text-link', contact.label);
+      link.href = contact.url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      row.append(link);
+    } else row.textContent = contact.label;
+    list.append(row);
+  }
+  return list;
+}
+
+function renderCollegeContacts() {
+  const parent = $('resource-content');
+  const grid = element('div', 'college-contact-grid');
+  for (const contact of COLLEGE_CONTACTS) {
+    const card = element('article', 'panel resource-block');
+    card.append(element('h2', '', contact.title), contactList(contact.lines));
+    grid.append(card);
+  }
+  const sources = element('article', 'panel resource-block');
+  sources.append(element('h2', '', 'Официальные источники'),
+    element('p', 'muted', 'Контакты сверены 3 декабря 2026 года. Актуальные сведения и графики отделов — на сайтах колледжа.'),
+    contactList(COLLEGE_CONTACT_SOURCES));
+  parent.append(grid, sources);
+}
+
 function renderProfile(data) {
   const panel = element('article', 'panel resource-block');
   const header = element('div', 'profile-heading');
@@ -1160,6 +1430,9 @@ function renderProfile(data) {
     for (const program of data.programs) programs.append(element('li', '', program.label));
     panel.append(element('h3', '', 'Учебные программы'), programs);
   }
+  const author = element('section', 'author-contacts');
+  author.append(element('h3', '', 'Связаться с автором приложения:'), contactList(AUTHOR_CONTACTS));
+  panel.append(author);
   $('resource-content').append(panel);
 }
 function renderItems(parent, items, kind, follow = (url, title) => openMaterial(url, title)) {
@@ -1257,35 +1530,115 @@ async function renderHomePrograms() {
     $('home-program-status').textContent = '';
     showProgramName();
   };
-  if (cachedPrograms.length) {
-    paintPrograms(selector, cachedPrograms);
-    show();
-    loadHomePlan();
-  } else {
-    $('home-program-status').textContent = serverLoading;
-  }
+  if (!cachedPrograms.length) $('home-program-status').textContent = serverLoading;
   try {
     const programs = await getPrograms();
     if (version !== accountVersion) return;
     const previous = selector.value;
     const hadCached = cachedPrograms.length > 0;
     if (JSON.stringify(programs) !== JSON.stringify(cachedPrograms)) {
-      selector.replaceChildren();
       paintPrograms(selector, programs);
-      if ([...selector.options].some(option => option.value === previous)) selector.value = previous;
     }
     cachedPrograms = programs;
     show();
     scheduleHomeCache();
-    if (!hadCached || selector.value !== previous) loadHomePlan();
+    if (!hadCached || selector.value !== previous) {
+      const saved = homePlanCache.get(selector.value);
+      if (saved) paintHomePlan($('home-plan'), saved);
+    }
   } catch (error) {
     if (version === accountVersion && !cachedPrograms.length) $('home-program-status').textContent = error.message;
   }
 }
 
+const studentCardSeen = new Set();
+
+function openStudentCardDialog(notice, automatic = false) {
+  const key = `${accountVersion}:${notice.program}`;
+  if (document.querySelector('.student-card-dialog[open]')) return;
+  if (automatic && (studentCardSeen.has(key) || quizSession || parkedQuiz || submittingQuiz)) return;
+  studentCardSeen.add(key);
+  const account = accountVersion;
+  const dialog = element('dialog', 'student-card-dialog');
+  const heading = element('h2', '', notice.title);
+  heading.id = 'student-card-heading';
+  heading.tabIndex = -1;
+  dialog.setAttribute('aria-labelledby', heading.id);
+  const error = element('p', 'student-card-error');
+  error.setAttribute('role', 'alert');
+  const actions = element('div', 'student-card-actions');
+  const later = element('button', 'secondary', 'Позже');
+  const sign = element('button', 'primary', 'Подписать');
+  later.type = sign.type = 'button';
+  later.addEventListener('click', () => dialog.close());
+  let pending = false;
+  dialog.addEventListener('cancel', event => { if (pending) event.preventDefault(); });
+  dialog.addEventListener('close', () => dialog.remove(), {once: true});
+  sign.addEventListener('click', async () => {
+    if (pending) return;
+    if (account !== accountVersion) { dialog.close(); return; }
+    pending = true;
+    sign.disabled = later.disabled = true;
+    error.textContent = '';
+    try {
+      const result = await window.pywebview.api.sign_student_card(notice.program);
+      if (!result.ok) throw Error(result.error);
+      dialog.close();
+      if (account !== accountVersion) return;
+      homePlanCache.delete(notice.program);
+      curriculumLoaded = '';
+      await loadHomePlan();
+      if (!$('page-curriculum').classList.contains('hidden')) await loadCurriculum(notice.program);
+    } catch (failure) {
+      error.textContent = failure.message || 'Не удалось подтвердить подпись в СДО.';
+    } finally {
+      pending = false;
+      sign.disabled = later.disabled = false;
+    }
+  });
+  actions.append(later, sign);
+  dialog.append(heading, element('p', 'student-card-message', notice.message), error, actions);
+  document.body.append(dialog);
+  dialog.showModal();
+  heading.focus({preventScroll: true});
+  dialog.scrollTop = 0;
+}
+
+function studentCardBanner(notice) {
+  const banner = element('article', 'student-card-notice');
+  const button = element('button', 'primary', 'Открыть и подписать');
+  button.type = 'button';
+  button.addEventListener('click', () => openStudentCardDialog(notice));
+  banner.append(element('strong', '', notice.title), button);
+  return banner;
+}
+
+function startProgramButton(item) {
+  const button = element('button', 'primary', 'Начать обучение');
+  button.type = 'button';
+  button.addEventListener('click', async () => {
+    button.disabled = true;
+    try {
+      const result = await window.pywebview.api.start_program(item.start_program);
+      if (!result.ok) throw Error(result.error);
+      homePlanCache.delete(item.start_program);
+      curriculumLoaded = '';
+      await loadHomePlan();
+      if (!$('page-curriculum').classList.contains('hidden')) await loadCurriculum(item.start_program);
+    } catch (error) {
+      showMessage(error.message);
+    } finally {
+      button.disabled = false;
+    }
+  });
+  return button;
+}
+
 function paintHomePlan(plan, items) {
   plan.replaceChildren();
   for (const item of items) {
+    if (item.student_card) { plan.append(studentCardBanner(item.student_card)); continue; }
+    if (item.start_program) { plan.append(startProgramButton(item)); continue; }
     const row = element('div', 'home-plan-row');
     row.append(internalLink(item.title, () => openCurriculumCourse(item)));
     const details = [item.hours, item.control].filter(Boolean);
@@ -1313,6 +1666,8 @@ async function loadHomePlan() {
     if (!result.ok) throw Error(result.error);
     if (!cached || JSON.stringify(cached) !== JSON.stringify(result.items)) paintHomePlan(plan, result.items);
     homePlanCache.set(program, result.items);
+    const notice = result.items.find(item => item.student_card)?.student_card;
+    if (notice) openStudentCardDialog(notice, true);
     scheduleHomeCache();
   } catch (error) {
     if (version !== planVersion) return;
@@ -1540,7 +1895,9 @@ async function loadCurriculum(selectedProgram = '') {
   curriculumLoaded = '';
   const version = ++curriculumVersion;
   const list = $('curriculum-list');
-  empty(list, 'Загружаю учебный план…');
+  const cached = homePlanCache.get(selectedProgram || selector.value);
+  if (cached) paintCurriculum(list, cached);
+  else empty(list, 'Загружаю учебный план…');
   try {
     await fillPrograms(selector);
   } catch (error) {
@@ -1552,10 +1909,18 @@ async function loadCurriculum(selectedProgram = '') {
   const program = selector.value;
   const result = await window.pywebview.api.curriculum(program);
   if (version !== curriculumVersion || program !== selector.value) return;
-  if (!result.ok) { empty($('curriculum-list'), result.error); return; }
+  if (!result.ok) { if (!cached) empty(list, result.error); return; }
   curriculumLoaded = program;
+  homePlanCache.set(program, result.items);
+  scheduleHomeCache();
+  paintCurriculum(list, result.items);
+}
+
+function paintCurriculum(list, items) {
   list.replaceChildren();
-  for (const item of result.items) {
+  for (const item of items) {
+    if (item.student_card) { list.append(studentCardBanner(item.student_card)); continue; }
+    if (item.start_program) { list.append(startProgramButton(item)); continue; }
     const card = element('article', 'course-card curriculum-card');
     const mark = item.teacher_avatar
       ? teacherPhoto(item.teacher_avatar, 'course-mark teacher-avatar')
@@ -1571,20 +1936,23 @@ async function loadCurriculum(selectedProgram = '') {
     if (item.grade) card.append(element('small', '', item.grade));
     list.append(card);
   }
-  if (!result.items.length) empty(list, 'Учебный план пока недоступен.');
+  if (!items.length) empty(list, 'Учебный план пока недоступен.');
 }
 async function signedIn(result) {
   const account = ++accountVersion;
+  document.querySelector('.student-card-dialog[open]')?.close();
   const cache = await window.pywebview.api.load_home_cache?.().catch(() => ({})) || {};
   if (account !== accountVersion) return;
   homeCacheOwner = result.username;
   cachedPrograms = cache.programs || [];
   cachedPanels = cache.panels || {};
+  cachedProfile = cache.profile || null;
+  sectionCache.clear();
   for (const [map, entries] of [[homePlanCache, cache.plans], [dayCache, cache.days], [progressCache, cache.progress]]) {
     map.clear();
     for (const [key, value] of entries || []) map.set(key, value);
   }
-  model = {...result.data, ...cachedPanels.calendar};
+  model = {events: [], deadlines: [], notifications: [], ...result.data, ...cachedPanels.calendar, ...cachedPanels.deadlines};
   const name = result.data.profile?.name || result.username;
   const [surname, personal, patronymic] = name.trim().split(/\s+/);
   const initials = [personal, patronymic].filter(Boolean).map(word => Array.from(word)[0].toUpperCase() + '.');
@@ -1594,32 +1962,57 @@ async function signedIn(result) {
   $('client-caption').classList.remove('hidden');
   $('login').classList.add('hidden'); $('app').classList.remove('hidden');
   $('password').value = '';
-  refreshUpdateDisplay().catch(() => {});
-  renderHomePrograms();
   render();
-  loadMiniDay(selectedDay);
-  loadDashboardPanels(accountVersion);
-  const avatar = model.profile?.avatar;
-  if (avatar) $('account-avatar').replaceChildren(teacherPhoto(avatar));
-  else loadAccountAvatar(accountVersion);
+  if (cachedPrograms.length) {
+    paintPrograms($('nav-program'), cachedPrograms);
+    $('nav-program-label').classList.remove('hidden');
+    showProgramName();
+    const saved = homePlanCache.get($('nav-program').value);
+    if (saved) paintHomePlan($('home-plan'), saved);
+  }
+  selectedDayEvents = dayCache.get(dayKey(selectedDay)) ?? null;
+  renderMiniCalendar();
+  if (cachedProfile) rememberProfile(cachedProfile);
+  else if (model.profile?.avatar) $('account-avatar').replaceChildren(teacherPhoto(model.profile.avatar));
+  refreshSignedIn(account, result.cached_dashboard).catch(() => {});
   const lastPage = sessionStorage.getItem('osek-page');
   if (lastPage && document.getElementById('page-' + lastPage)) showPage(lastPage);
   else showPage('home');
 }
 
+async function refreshSignedIn(account, cachedDashboard) {
+  if (cachedDashboard) {
+    const result = await window.pywebview.api.refresh();
+    if (account !== accountVersion) return;
+    if (result.ok) {
+      model = {...result.data, ...cachedPanels.calendar, ...cachedPanels.deadlines};
+      render();
+    }
+  }
+  scheduleHomeCache();
+  await loadDashboardPanels(account);
+  if (account !== accountVersion) return;
+  await loadMiniDay(selectedDay);
+  if (account !== accountVersion) return;
+  await loadAccountAvatar(account).catch(() => {});
+  if (account !== accountVersion) return;
+  await renderHomePrograms();
+  if (account === accountVersion) await loadHomePlan();
+}
+
 async function loadDashboardPanels(account) {
   const api = window.pywebview.api;
   if (!api.dashboard_panel) return;
-  empty($('home-deadlines'), serverLoading);
+  if (!cachedPanels.deadlines) empty($('home-deadlines'), serverLoading);
   empty($('notifications-list'), serverLoading);
-  for (const panel of ['calendar', 'deadlines', 'notifications']) {
+  for (const panel of ['deadlines', 'calendar', 'notifications']) {
     if (account !== accountVersion) break;
     try {
       const result = await api.dashboard_panel(panel);
       if (account !== accountVersion) break;
       if (!result.ok) throw Error(result.error);
       Object.assign(model, result.data);
-      if (panel === 'calendar') { cachedPanels[panel] = result.data; scheduleHomeCache(); }
+      if (panel !== 'notifications') { cachedPanels[panel] = result.data; scheduleHomeCache(); }
       if (panel === 'calendar') renderMiniCalendar();
       if (panel === 'deadlines') renderItems($('home-deadlines'), model.deadlines, 'deadline');
       if (panel === 'notifications') {
@@ -1628,7 +2021,7 @@ async function loadDashboardPanels(account) {
       }
     } catch (error) {
       if (account !== accountVersion) break;
-      if (panel === 'deadlines') empty($('home-deadlines'), error.message);
+      if (panel === 'deadlines' && !cachedPanels.deadlines) empty($('home-deadlines'), error.message);
       if (panel === 'notifications') empty($('notifications-list'), error.message);
     }
   }
@@ -1636,116 +2029,119 @@ async function loadDashboardPanels(account) {
 
 async function loadAccountAvatar(version) {
   const result = await window.pywebview.api.student_section('profile');
-  if (version !== accountVersion || !result.ok || !result.data.identity.avatar) return;
+  if (version !== accountVersion || !result.ok) return;
+  rememberProfile(result.data);
+}
+
+function rememberProfile(data) {
+  cachedProfile = data;
+  scheduleHomeCache();
+  if (!data.identity.avatar) return;
   const image = element('img');
-  image.src = result.data.identity.avatar;
+  image.src = data.identity.avatar;
   image.alt = '';
   $('account-avatar').replaceChildren(image);
 }
+
 async function init() {
   showReleaseStatus().catch(() => logAction('ui_error', 'release_status_failed'));
   const settings = await window.pywebview.api.settings();
+  nativeDrag = settings.nativeDrag === true;
+  $('notification-sounds').checked = settings.sounds === true;
   applyAppearance(settings.theme);
   savedAppearance = document.body.dataset.theme;
   const result = await window.pywebview.api.bootstrap();
   $('username').value = result.username || '';
   if (result.saved) {
-    checkUpdateOnSignIn();
     $('resume-state').classList.remove('hidden'); $('login-form').classList.add('hidden');
     const resumed = await window.pywebview.api.resume();
     $('resume-state').classList.add('hidden'); $('login-form').classList.remove('hidden');
     if (resumed.ok) await signedIn(resumed);
     else $('login-status').textContent = resumed.error || 'Не удалось войти автоматически';
   }
-  $('autostart').checked = !!settings.autostart;
-  $('notification-sounds').checked = settings.sounds !== false;
   $('log-path').textContent = await window.pywebview.api.get_log_path();
 }
 
-const updateDialog = $('update-dialog');
+const updateStatus = $('settings-update-status');
+const retryUpdate = $('check-for-update');
+const installUpdate = $('install-update');
 let updateBusy = false;
-let updateRetryAfter = 0;
 
-function checkUpdateOnSignIn() {
-  window.pywebview.api.refresh_update().then(refreshUpdateDisplay)
-    .catch(() => logAction('ui_error', 'release_status_failed'));
-}
-
-function paintUpdateProgress(progress) {
-  for (const id of ['settings-update-progress', 'dialog-update-progress']) {
-    const bar = $(id);
-    bar.classList.toggle('hidden', !progress);
-    if (progress) bar.value = progress.phase === 'restart' ? 100 : Math.floor(100 * progress.received / progress.total);
-  }
-}
-
-async function refreshUpdateDisplay() {
-  if (updateBusy || Date.now() < updateRetryAfter) return;
-  const result = await window.pywebview.api.check_for_update();
-  if (updateBusy || Date.now() < updateRetryAfter) return;
-  const version = result.version ? 'v0.' + result.version : '';
-  $('settings-update-status').textContent = result.failure || (version
-    ? (result.automatic ? 'Доступна версия ' + version : 'Автоустановка недоступна для этой сборки.')
-    : result.ok ? 'Установлена актуальная версия.' : 'Проверяю наличие обновлений…');
-  if (!$('app').classList.contains('hidden') && version && result.automatic && !result.failure) {
-    $('update-release-name').textContent = result.name || version;
-    await installAvailableUpdate();
-  } else if (!version && result.ok && updateDialog.open) {
-    updateDialog.close();
-  }
+function paintUpdate(result) {
+  const quizActive = Boolean(quizSession || parkedQuiz || submittingQuiz);
+  installUpdate.classList.toggle('hidden', !result.ready);
+  installUpdate.disabled = quizActive || updateBusy;
+  retryUpdate.disabled = Boolean(result.working || updateBusy);
+  updateStatus.textContent = result.error || (result.working ? 'Проверяю и скачиваю обновление…'
+    : result.ready ? (quizActive ? 'Обновление скачано. Завершите тест, чтобы установить его.'
+        : 'Версия v' + result.version + ' скачана и проверена.')
+    : 'Доступных обновлений нет.');
 }
 
 async function showReleaseStatus() {
   const api = window.pywebview.api;
   $('app-version').textContent = await api.app_version();
-  const refresh = () => refreshUpdateDisplay().catch(() => logAction('ui_error', 'release_status_failed'));
-  refresh();
-  window.setInterval(refresh, 5000);
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') refresh();
-  });
+  const refresh = async () => {
+    if (!updateBusy) paintUpdate(await api.check_for_update());
+  };
+  await refresh();
+  window.setInterval(() => refresh().catch(() => {}), 2000);
 }
 
-updateDialog.addEventListener('cancel', event => event.preventDefault());
-
-async function installAvailableUpdate() {
-  if (updateBusy) return;
+retryUpdate.addEventListener('click', async () => {
   updateBusy = true;
-  const status = text => {
-    $('settings-update-status').textContent = text;
-    $('update-dialog-status').textContent = text;
-  };
-  status('Скачиваю новую версию. Приложение перезапустится автоматически.');
-  if (!updateDialog.open) updateDialog.showModal();
+  paintUpdate({working: true});
   try {
-    const api = window.pywebview.api;
-    const result = await api.install_update();
-    if (!result.ok) throw Error(result.error);
-    for (;;) {
-      const progress = await api.update_progress();
-      if (progress.phase === 'error') throw Error(progress.error);
-      if (progress.phase !== 'idle') {
-        paintUpdateProgress(progress);
-        if (progress.phase === 'restart') {
-          status('Обновление скачано. Устанавливаю и перезапускаю приложение…');
-          return;
-        }
-        const percent = Math.floor(100 * progress.received / progress.total);
-        status(percent >= 100 ? 'Проверяю и распаковываю обновление…' : 'Скачиваю обновление · ' + percent + '%');
-      }
-      await new Promise(resolve => setTimeout(resolve, 240));
-    }
-  } catch (error) {
-    updateRetryAfter = Date.now() + 30_000;
+    const result = await window.pywebview.api.refresh_update();
     updateBusy = false;
-    paintUpdateProgress(null);
-    status((error.message || 'Не удалось установить обновление.') + ' Повторю автоматически через 30 секунд.');
+    paintUpdate(result);
+  } catch {
+    updateBusy = false;
+    paintUpdate({error: 'Не удалось проверить обновления. Повторите попытку.'});
   }
+});
+
+installUpdate.addEventListener('click', async () => {
+  if (quizSession || parkedQuiz || submittingQuiz || updateBusy) return;
+  updateBusy = true;
+  installUpdate.disabled = retryUpdate.disabled = true;
+  updateStatus.textContent = 'Готовлю обновление. Приложение закроется и откроется заново.';
+  let status;
+  try {
+    const result = await window.pywebview.api.install_update();
+    status = result.ok ? {working: true} : {ready: true, error: result.error};
+  } catch {
+    status = {ready: true, error: 'Не удалось установить обновление. Повторите попытку.'};
+  } finally {
+    updateBusy = false;
+    paintUpdate(status);
+  }
+});
+
+function fitNavigation(group) {
+  const menu = group.querySelector('.nav-popover');
+  menu.style.setProperty('--popover-shift', '0px');
+  const rect = menu.getBoundingClientRect();
+  const width = document.documentElement.clientWidth;
+  const shift = Math.max(8 - rect.left, Math.min(0, width - 8 - rect.right));
+  menu.style.setProperty('--popover-shift', shift + 'px');
+  menu.style.setProperty('--popover-max-height', Math.max(0, window.innerHeight - rect.top - 8) + 'px');
 }
 
 for (const group of navGroups) {
-  group.querySelector('summary').addEventListener('click', () => closeNavigation(group));
+  group.querySelector('summary').addEventListener('click', event => {
+    event.preventDefault();
+    if (document.activeElement instanceof HTMLSelectElement) document.activeElement.blur();
+    closeNavigation(group);
+    group.open = !group.open;
+    if (group.open) fitNavigation(group);
+  });
 }
+window.addEventListener('resize', () => {
+  for (const group of navGroups) {
+    if (group.open) fitNavigation(group);
+  }
+});
 document.addEventListener('click', event => {
   if (!event.target.closest('.nav-group')) closeNavigation();
 });
@@ -1834,11 +2230,30 @@ $('reader-back').addEventListener('click', () => {
 });
 $('login-form').addEventListener('submit', async event => {
   event.preventDefault();
-  $('login-status').textContent = 'Подключаюсь к sdo.i-spo.ru';
-  checkUpdateOnSignIn();
-  const result = await window.pywebview.api.login($('username').value, $('password').value);
-  if (result.ok) { $('login-status').textContent = ''; await signedIn(result); }
-  else $('login-status').textContent = result.error || 'Не удалось войти';
+  const submit = event.currentTarget.querySelector('button[type="submit"]');
+  if (submit.disabled) return;
+  const status = $('login-status');
+  const login = window.pywebview?.api?.login;
+  if (!login) {
+    status.textContent = 'Не удалось подключить интерфейс входа. Перезапустите приложение.';
+    return;
+  }
+  submit.disabled = true;
+  status.textContent = 'Подключаюсь к sdo.i-spo.ru';
+  try {
+    const result = await login($('username').value, $('password').value);
+    if (!result.ok) {
+      status.textContent = result.error || 'Не удалось войти';
+      return;
+    }
+    await signedIn(result);
+    status.textContent = '';
+  } catch {
+    status.textContent = 'Не удалось войти. Попробуйте ещё раз.';
+    logAction('ui_error', 'login_failed');
+  } finally {
+    submit.disabled = false;
+  }
 });
 $('logout').addEventListener('click', async () => {
   quizSession = parkedQuiz = quickReturn = null;
@@ -1848,6 +2263,7 @@ $('logout').addEventListener('click', async () => {
   homeCacheOwner = '';
   cachedPrograms = [];
   cachedPanels = {};
+  cachedProfile = null;
   dayCache.clear();
   chosenDocument = null;
   renderDocumentInfo();
@@ -1860,12 +2276,15 @@ $('logout').addEventListener('click', async () => {
   ++conversationListVersion;
   ++curriculumVersion;
   ++accountVersion;
+  document.querySelector('.student-card-dialog[open]')?.close();
   ++progressVersion;
   ++planVersion;
   progressObserver.disconnect();
   progressCache.clear();
   homePlanCache.clear();
   sectionCache.clear();
+  readerAssets.clear();
+  readerAssetBytes = 0;
   pendingProgress.clear();
   ++dayVersion;
   selectedDayEvents = null;
@@ -1895,15 +2314,11 @@ $('logout').addEventListener('click', async () => {
   $('username').value = '';
   $('password').value = '';
 });
-function syncAISettings() {
-  $('ai-url-label').classList.toggle('hidden', $('ai-provider').value !== 'relay');
-}
 async function loadAISettings() {
   const config = await window.pywebview.api.study_ai_settings();
   paintAIProfiles($('ai-saved-profiles'), config.profiles, config.active);
   $('ai-clear').disabled = !config.active;
   $('ai-clear-all').disabled = !config.profiles.length;
-  syncAISettings();
 }
 function paintAIProfiles(select, profiles, active) {
   const placeholder = element('option', '', profiles.length ? 'Выберите подключение' : 'Нет сохранённых ключей');
@@ -1930,13 +2345,12 @@ async function changeAISettings(operation, success) {
 }
 const manageAIProfiles = (action, success) => changeAISettings(() =>
   window.pywebview.api.manage_study_ai_keys(action, $('ai-saved-profiles').value), success);
-$('ai-provider').addEventListener('change', syncAISettings);
 $('ai-saved-profiles').addEventListener('change', () => manageAIProfiles('select', 'Ключ переключён.'));
 $('ai-settings').addEventListener('submit', event => {
   event.preventDefault();
   changeAISettings(async () => {
     const result = await window.pywebview.api.save_study_ai_settings(
-      $('ai-provider').value, $('ai-url').value, $('ai-key').value, $('ai-name').value);
+      $('ai-key').value, $('ai-name').value);
     if (result.ok) {
       $('ai-key').value = '';
       $('ai-name').value = '';
@@ -1952,12 +2366,12 @@ $('ai-clear-all').addEventListener('click', () => {
 });
 
 function applyAppearance(theme) {
-  const safe = ['night', 'cobalt', 'cream', 'pine', 'plum'].includes(theme) ? theme : 'night';
+  const safe = ['graphite', 'night', 'cobalt', 'cream', 'pine', 'plum'].includes(theme) ? theme : 'graphite';
   document.body.dataset.theme = safe;
   document.body.classList.toggle('light', safe === 'cobalt' || safe === 'cream');
   $('theme-options').querySelector('input[value="' + safe + '"]').checked = true;
 }
-let savedAppearance = 'night';
+let savedAppearance = 'graphite';
 $('theme-options').addEventListener('change', async (event) => {
   const target = event.target;
   const panel = $('theme-options');
@@ -1978,7 +2392,6 @@ $('theme-options').addEventListener('change', async (event) => {
     inputs.forEach(input => { input.disabled = false; });
   }
 });
-$('autostart').addEventListener('change', async event => { const result = await window.pywebview.api.set_autostart(event.target.checked); if (!result.ok) { event.target.checked = !event.target.checked; showMessage(result.error); } });
 window.setWindowMaximized = maximized => {
   const button = $('window-maximize');
   const label = maximized ? 'Восстановить размер' : 'Развернуть';
@@ -1987,14 +2400,21 @@ window.setWindowMaximized = maximized => {
   button.setAttribute('aria-label', label);
 };
 function windowCommand(command) {
-  if (command === 'close' && updateDialog.open) return;
   window.pywebview?.api?.window_command(command);
 }
 for (const [id, command] of [['window-minimize', 'minimize'], ['window-maximize', 'toggle_maximize'], ['window-close', 'close']]) {
   $(id).addEventListener('click', () => windowCommand(command));
 }
-for (const region of document.querySelectorAll('.pywebview-drag-region')) {
-  region.addEventListener('dblclick', () => windowCommand('toggle_maximize'));
+for (const region of document.querySelectorAll('.login-drag, .app-header')) {
+  region.addEventListener('mousedown', event => {
+    if (nativeDrag && event.button === 0 &&
+        !event.target.closest('button, summary, a, input, select, textarea, .nav-popover')) windowCommand('drag');
+  });
+  region.addEventListener('dblclick', event => {
+    if (!event.target.closest('button, summary, a, input, select, textarea, .nav-popover')) {
+      windowCommand('toggle_maximize');
+    }
+  });
 }
 window.addEventListener('pywebviewready', init);
 window.addEventListener('error', event => logAction('ui_error', event.message || 'unknown'));
