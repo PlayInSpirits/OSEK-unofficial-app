@@ -151,17 +151,21 @@
             <div class="reader-navigation">
               <button id="reader-back" type="button" class="ghost">← Назад</button>
               <button id="reader-quiz-results" type="button" class="ghost hidden">Результаты теста</button>
+              <div id="quiz-toolbox"></div>
             </div>
             <h1 id="reader-title"></h1>
             <p id="reader-status" class="muted" role="status"></p>
             <div id="reader-content" class="resource-content"></div>
           </div>
+          <div class="reader-side">
+          <div id="quiz-map"></div>
           <aside id="course-reference" class="panel course-reference hidden" aria-labelledby="course-reference-heading">
             <h2 id="course-reference-heading">Материалы предмета</h2>
             <p id="course-reference-name" class="muted"></p>
             <button id="course-reference-back" type="button" class="ghost hidden">← К списку тем</button>
             <div id="course-reference-content"></div>
           </aside>
+          </div>
         </div>
       </section>
       <section id="page-messages" class="page hidden">
@@ -260,11 +264,20 @@
         </label>
       </div><small id="theme-status" role="status"></small></fieldset><label class="setting"><span><strong>Звуки</strong><small>Сообщения, уведомления и звуки лаунчера</small></span><input id="notification-sounds" type="checkbox"></label><div class="setting ai-setting"><form id="ai-settings">
           <strong>API для ИИ</strong>
+          <details class="key-guide">
+            <summary>Как получить и подключить ключ Gemini?</summary>
+            <ol id="key-steps">
+              <li>Откройте <button type="button" class="studio-link">Google AI Studio ↗</button> и войдите в аккаунт Google. При первом входе ознакомьтесь с условиями сервиса.</li>
+              <li>На странице API Keys скопируйте готовый ключ. Если его нет, нажмите «Create API key», выберите или создайте проект и подтвердите создание ключа.</li>
+              <li>Вернитесь в ОСЭК. Введите любое название, вставьте скопированный ключ в поле «Ключ Gemini» и нажмите «Добавить ключ».</li>
+            </ol>
+            <small>Храните ключ в секрете. Для управления подключениями откройте «Настройки» → «API для ИИ».</small>
+          </details>
           <label>Сохранённые подключения <select id="ai-saved-profiles" disabled></select></label>
           <div><button id="ai-clear" type="button" class="ghost" disabled>Удалить выбранный ключ</button> <button id="ai-clear-all" type="button" class="ghost" disabled>Удалить все ключи</button></div>
           <label>Название <input id="ai-name" placeholder="Gemini account1" maxlength="60" required></label>
           <label>Ключ Gemini <input id="ai-key" type="password" autocomplete="off" required></label>
-          <small>При использовании ИИ текст вопроса или PDF отправляется Gemini.</small>
+          <small>При использовании ИИ вопросы, текст тем или PDF отправляются Gemini.</small>
           <div><button type="submit" class="primary">Добавить ключ</button></div>
           <small id="ai-settings-status" role="status"></small>
         </form></div><div class="setting update-setting">
@@ -279,6 +292,18 @@
     <span id="client-caption" class="client-caption hidden">Неофициальный клиент ОСЭК</span>
     <span id="app-version"></span>
   </footer>
+  <dialog id="key-dialog" class="student-card-dialog" aria-labelledby="key-heading">
+    <h2 id="key-heading">Ключ Gemini не подключён</h2>
+    <p>Для работы ИИ нужен API-ключ. Его можно добавить здесь или в настройках ОСЭК.</p>
+    <div class="key-guide"></div>
+    <form id="quick-key">
+      <label>Название<input name="profile" placeholder="Например, Учёба" maxlength="60" required></label>
+      <label>Ключ Gemini<input name="secret" type="password" autocomplete="off" required></label>
+      <small>Ключ хранится в системном хранилище. Не передавайте его другим людям. При запуске ИИ текст заданий и материалы отправляются в Gemini.</small>
+      <small role="status"></small>
+      <div><button class="ghost" type="button">Позже</button><button class="primary" type="submit">Добавить ключ</button></div>
+    </form>
+  </dialog>
   <dialog id="update-dialog" class="update-dialog" aria-labelledby="update-heading">
     <h2 id="update-heading">Обновление ОСЭК</h2>
     <p id="update-dialog-status" role="status"></p>

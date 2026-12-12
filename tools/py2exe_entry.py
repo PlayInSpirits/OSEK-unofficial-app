@@ -24,7 +24,11 @@ def main():
         from webview.platforms import edgechromium, winforms
         from webview.util import get_js_dir, interop_dll_path
 
+        from sdo_reborn.activity_forms import ActivityForms
+        from sdo_reborn.activity_forms.quiz_pages import read_other_pages
         from sdo_reborn.platforms import native
+        if not callable(ActivityForms) or not callable(read_other_pages):
+            raise RuntimeError("Activity forms are missing")
         from sdo_reborn.summary_pdf import summary_pdf
 
         if not (native.run("parse-courses", data=b"<main></main>").strip() == b"[]"):
@@ -39,6 +43,9 @@ def main():
             raise RuntimeError("Windows packaging check failed: callable(edgechromium.EdgeChrome)")
         if not (resource_path("web/index.html").is_file()):
             raise RuntimeError("Windows packaging check failed: resource_path(\"web/index.html\").is_file()")
+        for sound in ("confirm", "finish", "message", "navigation", "notification", "ready", "start"):
+            if not resource_path(f"web/sounds/{sound}.wav").read_bytes().startswith(b"RIFF"):
+                raise RuntimeError(f"Bad sound: {sound}")
         if not (resource_path("assets/icon.png").is_file()):
             raise RuntimeError("Windows packaging check failed: resource_path(\"assets/icon.png\").is_file()")
         if not (resource_path("sdo_reborn/install_update.ps1").is_file()):

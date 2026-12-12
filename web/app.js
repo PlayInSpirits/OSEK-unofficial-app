@@ -250,9 +250,10 @@ function paintReaderSnapshot(state) {
   $('reader-status').textContent = state.status;
   syncQuizResultsNavigation(state.history.at(-1));
   $('reader-content').replaceChildren(...state.body);
-  syncQuestionAIButtons();
-  $('reader-content').querySelector('.study-ai-account select')?.dispatchEvent(new Event('refresh-ai-profiles'));
   syncCourseReference(state.reference);
+  mountQuizPanels();
+  syncQuestionAIButtons();
+  $('quiz-toolbox').querySelector('.study-ai-account select')?.dispatchEvent(new Event('refresh-ai-profiles'));
   document.querySelector('main.content').scrollTop = state.scroll;
 }
 
@@ -262,7 +263,7 @@ function showPage(page, program = '') {
   closeNavigation();
   if (page !== 'resources') ++resourceVersion;
   logAction('tab', page);
-  if (homeCacheOwner) playInterfaceSound('navigation');
+  if (homeCacheOwner && !$('page-' + page)?.matches('.page:not(.hidden)')) playInterfaceSound('navigation');
   if (!['resources', 'reader', 'course'].includes(page)) sessionStorage.setItem('osek-page', page);
   if (page !== 'reader') {
     if (quizSession) parkQuiz();
@@ -505,7 +506,7 @@ function renderReferenceTopics() {
         button.textContent = 'Выжимка раздела сохранена';
         syncReferenceSection(section);
       };
-      const button = addStudyButton(actions, 'Создать выжимку материалов колледжа в этом разделе', async updateStatus => {
+      const button = addStudyButton(actions, 'Создать выжимку раздела', async updateStatus => {
         if (pendingReferenceSections.size) return {ok: false, error: 'Другой раздел уже обрабатывается.'};
         pendingReferenceSections.add(sectionKey);
         syncReferenceSection(actions.parentElement);
@@ -568,18 +569,19 @@ async function generateSectionSummaries(topics, updateStatus) {
   const cached = await api.study_pdf_topics(topics, 'cached');
   if (!cached.ok) return cached;
   const saved = new Set(cached.data.filter(item => item.markdown).map(item => item.index));
+  if (saved.size < topics.length) await requireGeminiKey(updateStatus);
   const missing = [];
   let lookupError = '';
   for (const [index, topic] of topics.entries()) {
     if (saved.has(index)) continue;
     try {
-      const resolved = await resolveTopicPdfs(topic);
-      if (resolved.pdfs.length) missing.push(resolved);
+      const resolved = await resolveTopicMaterials(topic);
+      if (resolved.pdfs.length || resolved.text) missing.push(resolved);
     } catch (error) {
       lookupError ||= error.message;
     }
   }
-  if (!missing.length && !saved.size) return {ok: false, error: lookupError || 'В этом разделе не найдено доступных PDF.'};
+  if (!missing.length && !saved.size) return {ok: false, error: lookupError || 'В разделе нет доступного текста или PDF.'};
   let generated = {ok: true, data: []};
   if (missing.length) {
     const started = performance.now();
@@ -597,20 +599,32 @@ async function generateSectionSummaries(topics, updateStatus) {
     }
   }
   if (!generated.ok) return generated;
+  if (generated.data.some(item => item.markdown)) playInterfaceSound('ready');
   const count = saved.size + generated.data.filter(item => item.markdown).length;
-  const warning = generated.data.map(item => item.warning).filter(Boolean).join(' ');
+  const warning = [lookupError, ...generated.data.map(item => item.warning)].filter(Boolean).join(' ');
   const notice = [`PDF-конспекты доступны: ${count} из ${topics.length}.`, warning].filter(Boolean).join(' ');
-  return {ok: count > 0, data: count === topics.length, error: warning || 'Gemini не смог прочитать PDF.', notice};
+  return {ok: count > 0, data: count === topics.length, error: warning || 'Gemini не смог прочитать материалы.', notice};
 }
 
-async function resolveTopicPdfs(topic) {
+async function resolveTopicMaterials(topic) {
   if (topic.pdfs.length) return topic;
   if (materialSection(topic.url) === 'pdf') return {...topic, pdfs: [topic.url]};
   const result = await window.pywebview.api.student_section('material', '', topic.url);
   if (!result.ok) throw Error(result.error);
   const blocks = result.data.blocks || [];
-  return {...topic, pdfs: result.data.localLessonPdf || hasBookPages(blocks)
-    ? [result.data.localLessonPdf || topic.url] : referencePdfLinks(blocks)};
+  const pdfs = result.data.localLessonPdf || hasBookPages(blocks)
+    ? [result.data.localLessonPdf || topic.url] : referencePdfLinks(blocks);
+  if (pdfs.length) return {...topic, pdfs};
+  if (result.data.forms?.length) throw Error('Для конспекта нужен учебный материал без формы ответа.');
+  function plain(node) {
+    if (typeof node === 'string') return node;
+    if (!node || ['audio', 'video', 'img', 'source'].includes(node.tag)) return '';
+    const body = (node.children || []).map(plain).join('');
+    if (['th', 'td'].includes(node.tag)) return body + '\t';
+    return ['br','div','p','li','section','tr','h1','h2','h3','h4','h5','h6'].includes(node.tag) ? body + '\n' : body;
+  }
+  const text = blocks.map(plain).join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  return {...topic, pdfs, text};
 }
 
 function mountTopicSummary(content, topic) {
@@ -789,6 +803,7 @@ async function renderReader() {
   syncQuizResultsNavigation(null);
   const content = $('reader-content');
   content.replaceChildren();
+  mountQuizPanels();
   $('reader-title').textContent = reading.title;
   $('reader-status').textContent = serverLoading;
   try {
@@ -892,6 +907,7 @@ function paintReader(data, reading) {
     }
     if (!content.hasChildNodes()) empty(content, 'СДО не вернула подробности.');
   }
+  mountQuizPanels();
 }
 
 function syncQuizResultsNavigation(reading) {
@@ -979,20 +995,13 @@ function curriculumTeacher(item) {
   return internalLink(item.teacher, () => openReader('teacher', item.teacher, item.teacher_url, item.teacher_avatar));
 }
 
-const questionAICooldownMs = 60_000;
-let questionAIUntil = 0;
 let questionAIPending = false;
-let questionAITimer = null;
 
 function syncQuestionAIButtons(buttons = document.querySelectorAll('[data-question-ai]')) {
-  const seconds = Math.max(0, Math.ceil((questionAIUntil - performance.now()) / 1000));
   for (const button of buttons) {
-    button.disabled = seconds > 0 || questionAIPending;
-    button.textContent = seconds ? `Режим ИИ · ${seconds} с` : questionAIPending ? 'Режим ИИ · ожидаю ответ' : 'Режим ИИ';
-  }
-  if (!seconds && questionAITimer !== null) {
-    clearInterval(questionAITimer);
-    questionAITimer = null;
+    const ready = button.dataset.ready === 'true';
+    button.disabled = ready || questionAIPending || submittingQuiz;
+    button.textContent = ready ? 'Подсказки получены' : questionAIPending ? 'Ожидаю ответ…' : 'Режим ИИ';
   }
 }
 
@@ -1006,16 +1015,23 @@ function addStudyButton(parent, title, request, apply, isQuestion = false) {
   const status = element('p', 'muted study-ai-status');
   status.setAttribute('role', 'status');
   button.onclick = async () => {
+    let timer;
     if (isQuestion) {
-      if (questionAIPending || performance.now() < questionAIUntil) return;
+      if (submittingQuiz || questionAIPending || button.dataset.ready === 'true') return;
       questionAIPending = true;
-      questionAIUntil = performance.now() + questionAICooldownMs;
-      if (questionAITimer === null) questionAITimer = setInterval(syncQuestionAIButtons, 200);
       syncQuestionAIButtons();
     } else {
       button.disabled = true;
     }
-    status.textContent = 'Получаю результат…';
+    if (isQuestion) {
+      const start = performance.now();
+      const tick = () => {
+        const elapsed = Math.floor((performance.now() - start) / 1000);
+        status.textContent = `Gemini готовит ответ… ${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, '0')}`;
+      };
+      tick();
+      timer = setInterval(tick, 1000);
+    } else status.textContent = 'Получаю результат…';
     try {
       const result = await request(message => { status.textContent = message; });
       if (!result.ok) throw Error(result.error);
@@ -1025,7 +1041,9 @@ function addStudyButton(parent, title, request, apply, isQuestion = false) {
       status.textContent = error.message;
     } finally {
       if (isQuestion) {
+        clearInterval(timer);
         questionAIPending = false;
+        syncQuestionAIButtons([button]);
         syncQuestionAIButtons();
       } else {
         button.disabled = button.dataset.summaryReady === 'true';
@@ -1130,6 +1148,8 @@ function assignmentDraftButton(reading, status) {
     status.textContent = 'Открываю материал темы и готовлю черновик…';
     try {
       const api = window.pywebview.api;
+      await requireGeminiKey(message => { status.textContent = message; });
+      if (account !== accountVersion || !button.isConnected) return;
       let result = await api.study_assignment_doc(...args);
       if (result.profile && account === accountVersion && button.isConnected) {
         const student = await requestAssignmentProfile(result.profile);
@@ -1137,6 +1157,7 @@ function assignmentDraftButton(reading, status) {
         result = await api.study_assignment_doc(...args, student);
       }
       if (!result.ok) throw Error(result.error);
+      if (result.saved && account === accountVersion) playInterfaceSound('ready');
       status.textContent = !result.saved ? 'Сохранение отменено.' : result.opened
         ? 'Черновик сохранён и передан редактору Word.' : 'Черновик сохранён. Откройте его в редакторе Word.';
     } catch (error) {
@@ -1151,6 +1172,114 @@ function assignmentDraftButton(reading, status) {
 
 let activityRequests = 0;
 
+function mountQuizPanels() {
+  const form = $('reader-content').querySelector('.quiz-work');
+  $('quiz-map').replaceChildren(...(form ? [form.questionMap] : []));
+  $('quiz-toolbox').replaceChildren(...(form?.aiTools ? [form.aiTools] : []));
+  $('reader-layout').classList.toggle('quiz-active', Boolean(form));
+  $('reader-layout').classList.toggle('reader-split', Boolean(form || courseReference));
+}
+
+function prepareQuiz(form, controls) {
+  const cards = [...controls.querySelectorAll('.activity-question')];
+  if (!cards.length) return;
+  form.classList.add('quiz-work');
+  form.aiTools = controls.querySelector('.study-question-tools');
+  const map = element('section', 'panel quiz-index');
+  form.questionMap = map;
+  const grid = element('div', 'quiz-numbers');
+  map.append(element('h2', '', 'Вопросы теста'), grid,
+    element('small', 'muted', '✓ Есть ответ　 ⚑ Отмечен'));
+  const line = element('div', 'quiz-metrics');
+  const position = element('strong');
+  const filled = element('span', 'muted');
+  line.append(position, filled);
+  const progress = element('progress', 'study-progress');
+  progress.max = cards.length;
+  progress.setAttribute('aria-label', 'Дано ответов на странице');
+  controls.prepend(line, progress);
+  const footer = element('div', 'quiz-actions');
+  const previous = element('button', 'ghost', '← Назад');
+  const next = element('button', 'primary', 'Следующий вопрос →');
+  const submitters = [...controls.querySelectorAll('button[type=submit]')];
+  previous.type = next.type = 'button';
+  footer.append(previous, next, ...submitters);
+  controls.append(footer);
+  let current = 0;
+  const buttons = cards.map((card, i) => {
+    const button = element('button', '', i + 1);
+    button.type = 'button';
+    button.onclick = () => select(i);
+    grid.append(button);
+    const flag = card.querySelector('.activity-flag');
+    if (flag) card.prepend(flag);
+    const choices = card.querySelectorAll('.activity-choice:not(.activity-flag)');
+    if (choices.length) {
+      const hint = card.querySelector('.activity-choice:not(.activity-flag) input[type=checkbox]')
+        ? 'Выберите один или несколько вариантов' : 'Выберите один вариант';
+      card.querySelector('.activity-question-text')?.after(element('small', 'muted quiz-hint', hint));
+    }
+    return button;
+  });
+  function update() {
+    let count = 0;
+    cards.forEach((card, i) => {
+      const marked = Boolean(card.querySelector('.activity-flag input:checked'));
+      const answered = [...card.querySelectorAll('input,textarea,select')].some(input =>
+        !input.closest('.activity-flag') && (['checkbox','radio'].includes(input.type) ? input.checked :
+          input.value.trim() && !(input.tagName === 'SELECT' && input.value === '0')));
+      if (answered) count++;
+      const button = buttons[i];
+      button.classList.toggle('answered', answered);
+      button.classList.toggle('flagged', marked);
+      button.setAttribute('aria-current', i === current ? 'step' : 'false');
+      button.setAttribute('aria-label', 'Вопрос ' + (i + 1) + (answered ? ', есть ответ' : '') + (marked ? ', отмечен' : ''));
+    });
+    progress.value = count;
+    filled.textContent = `Отвечено ${count} из ${cards.length}`;
+  }
+  function select(index, focus = true) {
+    if (controls.disabled || !cards[index]) return;
+    current = index;
+    cards.forEach((card, i) => card.classList.toggle('hidden', i !== index));
+    previous.disabled = !index;
+    next.classList.toggle('hidden', index === cards.length - 1);
+    submitters.forEach(button => button.classList.toggle('hidden', index !== cards.length - 1));
+    position.textContent = `Вопрос ${index + 1} из ${cards.length}`;
+    update();
+    if (focus) {
+      cards[index].tabIndex = -1;
+      cards[index].focus({preventScroll:true});
+      form.scrollIntoView({block:'start'});
+    }
+  }
+  previous.onclick = () => select(current - 1);
+  next.onclick = () => select(current + 1);
+  form.addEventListener('input', update);
+  form.addEventListener('submit', event => {
+    if (current < cards.length - 1) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      select(current + 1);
+    }
+  });
+  select(0, false);
+}
+
+function quizChoice(widget) {
+  return ['radio','checkbox'].includes(widget.kind) && !/:flagged$/i.test(widget.name)
+    && !/отметить вопрос|снять отметку|flag question/i.test(widget.label);
+}
+
+function otherQuizQuestion(group, id) {
+  function text(node) {
+    return typeof node === 'string' ? node : (node?.children || []).map(text).join('');
+  }
+  const options = group.widgets.filter(quizChoice);
+  return {id, question: text(group.content).trim(), multiple: options.every(o => o.kind === 'checkbox'),
+    options: options.map((o, index) => ({id:index, text:(o.caption?.length ? o.caption.map(text).join('') : o.label).trim()}))};
+}
+
 function renderActivityForm(data, reading) {
   const form = element('form', 'panel resource-block activity-form');
   const controls = element('fieldset');
@@ -1158,42 +1287,80 @@ function renderActivityForm(data, reading) {
   status.setAttribute('role', 'status');
   let files = [];
   form.addEventListener('input', () => { reading.workSaved = false; });
+  const upload = data.upload && !new URL(reading.url).pathname.startsWith('/mod/quiz/');
+  const actions = upload ? element('div', 'answer-actions') : controls;
+  const needsFile = data.upload && !data.existingCount && !data.groups.some(group => group.widgets.length);
   if (data.upload) {
-    controls.append(element('h2', '', 'Загрузить ответ'));
+    const heading = element('div', 'answer-heading');
+    heading.append(element('h2', '', 'Ваш ответ'));
+    const badge = element('span', 'answer-state');
+    heading.append(badge);
+    controls.append(heading);
     if (data.existingCount) controls.append(element('p', 'muted', data.existingFiles.join(', ') || 'На СДО уже есть вложения.'));
+    function row(kind, symbol, title, caption, button) {
+      const box = element('div', 'answer-row ' + kind);
+      const icon = element('span', 'answer-icon', symbol);
+      icon.setAttribute('aria-hidden', 'true');
+      const details = element('div', 'answer-details');
+      details.append(title, caption);
+      box.append(icon, details, button);
+      controls.append(box);
+      return box;
+    }
+    if (upload) {
+      form.classList.add('assignment-answer');
+      const draft = assignmentDraftButton(reading, status);
+      const number = reading.title.match(/(?:тем[аеуы]\s*)?(\d+(?:\.\d+)+)/i)?.[1];
+      draft.textContent = 'Создать черновик';
+      row('answer-draft', '✧', element('strong', '', 'Черновик Word с ИИ'),
+        element('small', '', draft.disabled ? draft.title :
+          'Gemini подготовит файл по заданию и материалам темы ' + number + '. Перед отправкой его можно проверить и изменить.'), draft);
+      actions.append(element('small', '', needsFile ? 'В СДО уйдёт только прикреплённый файл' : 'Проверьте ответ перед сохранением в СДО'));
+    }
     const pick = element('button', 'ghost', 'Прикрепить файл');
     pick.type = 'button';
-    pick.disabled = data.maxFiles > 0 && data.existingCount >= data.maxFiles;
-    const remove = element('button', 'ghost hidden', 'Отменить выбор');
+    const full = data.maxFiles > 0 && data.existingCount >= data.maxFiles;
+    pick.disabled = full;
+    const remove = element('button', 'ghost hidden', '×');
     remove.type = 'button';
-    const selection = element('p', 'muted');
+    remove.title = 'Отменить выбор файла';
+    remove.setAttribute('aria-label', remove.title);
+    const selection = element('strong');
+    const hint = element('small');
+    row('answer-file', '▤', selection, hint, pick).append(remove);
+    function refreshFiles(sizes = []) {
+      const chosen = files.length > 0;
+      badge.textContent = chosen ? 'Выбрано на компьютере' : data.existingCount ? 'Есть вложения в СДО' : 'Ещё не отправлен';
+      selection.textContent = chosen ? files.join(', ') : full ? 'Лимит вложений достигнут' : 'Файл не выбран';
+      const size = sizes.length && sizes.every(Number.isFinite) ? Math.ceil(sizes.reduce((a,b) => a+b, 0) / 1024) + ' КБ · ' : '';
+      hint.textContent = chosen ? size + 'Выбрано файлов: ' + files.length : full ? 'Удалите старое вложение в СДО для замены' : 'Прикрепите готовый ответ с компьютера';
+      pick.textContent = chosen ? 'Заменить' : 'Прикрепить файл';
+      remove.classList.toggle('hidden', !chosen);
+      for (const button of actions.querySelectorAll('button[type=submit]')) button.disabled = needsFile && !chosen;
+    }
+    refreshFiles();
     pick.onclick = async () => {
       try {
         activityRequests += 1;
+        controls.disabled = true;
         const result = await window.pywebview.api.activity_pick(data.token);
         if (!result.ok) throw Error(result.error);
         if (result.names) {
           files = result.names;
           if (files.length) reading.workSaved = false;
-          selection.textContent = files.join(', ');
-          remove.classList.toggle('hidden', !files.length);
+          refreshFiles(result.sizes);
         }
       } catch (error) {
         status.textContent = error.message;
       } finally {
+        controls.disabled = false;
         activityRequests -= 1;
       }
     };
     remove.onclick = () => {
       files = [];
-      selection.textContent = '';
-      remove.classList.add('hidden');
+      refreshFiles();
     };
-    controls.append(pick, remove, selection);
-    if (activityModules.has(new URL(reading.url).pathname.split('/')[2]) &&
-        !new URL(reading.url).pathname.startsWith('/mod/quiz/')) {
-      controls.append(assignmentDraftButton(reading, status));
-    }
   }
   const quizQuestions = [];
   for (const group of data.groups) {
@@ -1209,7 +1376,7 @@ function renderActivityForm(data, reading) {
     for (const widget of group.widgets) {
       const control = makeActivityWidget(widget);
       target.append(control);
-      if (widget.number && ['radio', 'checkbox'].includes(widget.kind)) {
+      if (group.question && quizChoice(widget)) {
         choices.push({control, kind: widget.kind, text: control.querySelector('.activity-answer-caption')?.textContent.trim()});
       }
     }
@@ -1233,16 +1400,43 @@ function renderActivityForm(data, reading) {
       : url.pathname + ':' + (url.searchParams.get('attempt') || '');
     let keyChange = Promise.resolve();
     const getAnswers = async (cachedOnly = false) => {
-      if (!cachedOnly) await keyChange;
-      return window.pywebview.api.study_ai('quiz:' + quizId, {questions, legacyScope}, cachedOnly);
+      const api = window.pywebview.api;
+      const all = [...questions];
+      if (cachedOnly) {
+        const local = await api.study_ai('quiz:' + quizId, {questions, legacyScope}, true);
+        if (!local.ok || local.data.length !== questions.length) return local;
+      }
+      await keyChange;
+      if (!cachedOnly) await requireGeminiKey(message => {
+        tools.querySelector('.study-ai-status').textContent = message;
+      });
+      const pages = await api.quiz_pages(data.token);
+      if (!pages.ok) return pages;
+      for (const group of pages.data) all.push(otherQuizQuestion(group, all.length));
+      if (questions.length !== data.groups.filter(g => g.question).length ||
+          all.some(q => !q.question || q.options.length < 2 || q.options.some(o => !o.text))) {
+        throw Error('Не все вопросы имеют текст и варианты. Неполный тест не отправлен.');
+      }
+      if (submittingQuiz || (!form.isConnected && !parkedQuiz?.body.includes(form))) throw Error('Попытка изменилась.');
+      const result = await api.study_ai('quiz:' + quizId, {questions: all, legacyScope}, cachedOnly);
+      if (result.ok) result.complete = result.data.length === all.length && result.data.every(a => a.optionIds.length);
+      return result;
     };
     const applyAnswers = answers => {
       for (const {questionId, optionIds} of answers) {
-        quizQuestions[questionId].choices.forEach(({control}, id) =>
-          control.classList.toggle('study-ai-suggested', optionIds.includes(id)));
+        if (!quizQuestions[questionId]) continue;
+        quizQuestions[questionId].choices.forEach(({control}, id) => {
+          const suggested = optionIds.includes(id);
+          control.classList.toggle('study-ai-suggested', suggested);
+          control.querySelector('.quiz-ai-label')?.remove();
+          if (suggested) control.append(element('small', 'quiz-ai-label', 'Подсказка ИИ'));
+        });
       }
     };
-    addStudyButton(tools, 'Режим ИИ', () => getAnswers(), applyAnswers, true);
+    const aiButton = addStudyButton(tools, 'Режим ИИ', () => getAnswers(), answers => {
+      applyAnswers(answers);
+      if (answers.length && answers.every(answer => answer.optionIds.length)) aiButton.dataset.ready = 'true';
+    }, true);
     const account = element('label', 'study-ai-account hidden', 'Ключ ИИ ');
     const select = element('select');
     account.append(select);
@@ -1277,7 +1471,11 @@ function renderActivityForm(data, reading) {
       const status = tools.querySelector('.study-ai-status');
       if (status.textContent) return;
       applyAnswers(result.data);
-      const count = result.data.filter(answer => answer.optionIds.length).length;
+      const count = result.data.filter(answer => answer.questionId < questions.length && answer.optionIds.length).length;
+      if (result.complete) {
+        aiButton.dataset.ready = 'true';
+        syncQuestionAIButtons([aiButton]);
+      }
       if (count) status.textContent = `Сохранённые рекомендации: ${count} из ${questions.length}.`;
     }).catch(() => {});
   }
@@ -1285,9 +1483,13 @@ function renderActivityForm(data, reading) {
     const button = element('button', 'primary', text);
     button.type = 'submit';
     button.value = String(index);
-    controls.append(button);
+    if (upload && /^сохранить$/i.test(text)) button.textContent = 'Сохранить в СДО →';
+    button.disabled = needsFile && !files.length;
+    actions.append(button);
   }
+  if (upload) controls.append(actions);
   form.append(controls, status);
+  if (new URL(reading.url).pathname.startsWith('/mod/quiz/')) prepareQuiz(form, controls);
   form.addEventListener('submit', async event => {
     event.preventDefault();
     if (data.upload && !files.length && !data.existingCount && !data.groups.some(group => group.widgets.length)) {
@@ -1299,7 +1501,7 @@ function renderActivityForm(data, reading) {
     const values = Object.fromEntries(new FormData(form));
     const version = readerVersion;
     const isQuiz = quizSession === reading || new URL(reading.url).pathname.startsWith('/mod/quiz/');
-    if (isQuiz) submittingQuiz = true;
+    if (isQuiz) { submittingQuiz = true; syncQuestionAIButtons(); }
     activityRequests += 1;
     controls.disabled = true;
     status.textContent = files.length ? 'Загружаю файл и сохраняю ответ…' : 'Отправляю данные в СДО…';
@@ -1307,9 +1509,12 @@ function renderActivityForm(data, reading) {
       const result = await window.pywebview.api.activity_submit(data.token, index, values, Boolean(files.length));
       if (version !== readerVersion) return;
       if (!result.ok) throw Error(result.error);
+      const wasAttempt = quizSession === reading;
       reading.workSaved = true;
       paintReader(result.data, reading);
-      playInterfaceSound('confirm');
+      if (!isQuiz && data.upload) playInterfaceSound('confirm');
+      if (isQuiz && !wasAttempt && quizSession === reading) playInterfaceSound('start');
+      if (isQuiz && wasAttempt && !quizSession && !result.data.notice) playInterfaceSound('finish');
       $('reader-status').textContent = result.data.notice || 'СДО подтвердила действие.';
       document.querySelector('main.content').scrollTop = 0;
     } catch (error) {
@@ -1321,7 +1526,7 @@ function renderActivityForm(data, reading) {
       form.append(reload);
     } finally {
       activityRequests -= 1;
-      if (isQuiz) submittingQuiz = false;
+      if (isQuiz) { submittingQuiz = false; syncQuestionAIButtons(); }
     }
   });
   return form;
@@ -2110,9 +2315,9 @@ let updateInstallError = '';
 
 function workBlocksUpdate() {
   return Boolean(quizSession || parkedQuiz || submittingQuiz || activityRequests ||
-    pendingReferenceSections.size || questionAIPending ||
+    pendingReferenceSections.size || questionAIPending || documentBusy ||
     document.querySelector('dialog[open]:not(#update-dialog)') ||
-    readerHistory.some(reading => {
+    [...readerHistory, ...(quickReturn?.reader?.history || [])].some(reading => {
       if (reading.section !== 'material') return false;
       const path = new URL(reading.url).pathname;
       if (path.startsWith('/mod/quiz/')) {
@@ -2396,6 +2601,60 @@ $('logout').addEventListener('click', async () => {
   $('username').value = '';
   $('password').value = '';
 });
+const keyDialog = $('key-dialog');
+const quickKey = $('quick-key');
+const keySteps = $('key-steps').cloneNode(true);
+keySteps.removeAttribute('id');
+keyDialog.querySelector('.key-guide').append(keySteps);
+for (const link of document.querySelectorAll('.studio-link')) {
+  link.onclick = async () => {
+    const url = 'https://aistudio.google.com/apikey';
+    try {
+      if ((await window.pywebview.api.document_open_link(url)).ok) return;
+    } catch {}
+    link.textContent = url;
+  };
+}
+quickKey.querySelector('button[type=button]').onclick = () => keyDialog.close();
+keyDialog.addEventListener('close', () => { quickKey.reset(); keyDialog.report = null; });
+
+async function requireGeminiKey(report) {
+  const account = accountVersion;
+  const state = await window.pywebview.api.study_ai_settings();
+  if (account !== accountVersion) throw Error('Учётная запись изменилась.');
+  if (state.profiles.some(p => p.mode === 'gemini' && p.id === state.active)) return;
+  if (!keyDialog.open) {
+    quickKey.querySelector('[role=status]').textContent = '';
+    keyDialog.report = report;
+    keyDialog.showModal();
+  }
+  throw Error('Подключите ключ Gemini и повторите действие.');
+}
+
+quickKey.onsubmit = async event => {
+  event.preventDefault();
+  const account = accountVersion;
+  const submit = quickKey.querySelector('[type=submit]');
+  const status = quickKey.querySelector('[role=status]');
+  if (submit.disabled) return;
+  submit.disabled = true;
+  try {
+    const result = await window.pywebview.api.save_study_ai_settings(
+      quickKey.elements.secret.value, quickKey.elements.profile.value);
+    if (!result.ok) throw Error(result.error);
+    if (account !== accountVersion || !keyDialog.open) return;
+    keyDialog.close();
+    $('quiz-toolbox').querySelector('select')?.dispatchEvent(new Event('refresh-ai-profiles'));
+    loadAISettings().catch(() => {});
+    const message = 'Ключ подключён. Нажмите кнопку ИИ ещё раз.';
+    keyDialog.report?.(message);
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    submit.disabled = false;
+  }
+};
+
 async function loadAISettings() {
   const config = await window.pywebview.api.study_ai_settings();
   paintAIProfiles($('ai-saved-profiles'), config.profiles, config.active);
@@ -2510,15 +2769,39 @@ async function loadConversations() {
   const result = await window.pywebview.api.conversations();
   if (version !== conversationListVersion) return;
   if (!result.ok) { empty($('conversation-list'), result.error); return; }
+  paintConversations(result.items);
+}
+
+window.refreshInbox = (owner, kind, data) => {
+  if (!homeCacheOwner || owner !== homeCacheOwner) return;
+  if (kind === 'messages') {
+    if (!$('back-to-conversations').classList.contains('hidden')) return;
+    if (messagesLoaded) paintConversations(data);
+    return;
+  }
+  if (kind !== 'notifications') return;
+  model.unread_notifications = data.unread;
+  renderNotificationCount();
+  if (JSON.stringify(model.notifications) === JSON.stringify(data.items)) return;
+  const list = $('notifications-list');
+  const opened = new Set(model.notifications.filter((item, index) => list.children[index]?.open).map(item => item.id));
+  model.notifications = data.items;
+  renderItems(list, model.notifications, 'notification');
+  data.items.forEach((item, index) => {
+    if (item.id && opened.has(item.id)) list.children[index].open = true;
+  });
+};
+
+function paintConversations(items) {
   messagesLoaded = true;
   const list = $('conversation-list'); list.replaceChildren();
-  for (const item of result.items) {
+  for (const item of items) {
     const row = element('button', 'conversation-row', item.name + (item.unread ? ` · ${item.unread} новых` : ''));
     row.dataset.conversationId = item.id;
     row.addEventListener('click', () => openConversation(item));
     list.append(row);
   }
-  if (!result.items.length) empty(list, 'Переписок пока нет.');
+  if (!items.length) empty(list, 'Переписок пока нет.');
 }
 
 $('people-search-form').addEventListener('submit', async event => {

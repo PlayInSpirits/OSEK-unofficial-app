@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
+from zipfile import ZipFile
 
 from bs4 import BeautifulSoup
 
@@ -12,6 +13,7 @@ from sdo_reborn.activity_forms import ActivityForms
 from sdo_reborn.client import SDOClient, SDOError
 from sdo_reborn.document_check import read_document
 from sdo_reborn.documents import StudentFiles
+from sdo_reborn.platforms.assignment_doc import TABLE_PROMPT, document
 from sdo_reborn.sections import StudentSections, project_content
 from sdo_reborn.study_ai import AIError, StudyAI
 from sdo_reborn.summary_pdf import summary_pdf
@@ -276,7 +278,7 @@ class LinuxRegressions(unittest.TestCase):
             files._lesson_cache_path(topic).write_bytes(b"%PDF-1.4 truncated")
             self.assertEqual(files.cached_lesson_pdf(topic), b"")
 
-    def test_study_actions_have_separate_two_minute_cooldowns(self):
+    def test_quiz_can_retry_immediately_while_documents_have_separate_cooldowns(self):
         study = StudyAI(Path("unused.sqlite3"))
         with (
             patch("sdo_reborn.study_ai.time.monotonic", return_value=100) as clock,
@@ -285,20 +287,40 @@ class LinuxRegressions(unittest.TestCase):
             study._timed_request("key", "quiz", {})
             study._timed_request("key", "pdf_topics", [])
             study.assignment("key", {"topic": "Тема"}, b"%PDF-")
-            for kind in ("question", "summary", "assignment"):
+            study._timed_request("key", "quiz", {})
+            for kind in ("summary", "assignment"):
                 with self.assertRaisesRegex(AIError, "120 с"):
                     study._timed_request("key", kind, {})
             clock.return_value = 219.1
             with self.assertRaisesRegex(AIError, "1 с"):
-                study._timed_request("key", "quiz", {})
+                study._timed_request("key", "pdf_topics", [])
             clock.return_value = 220
-            study._timed_request("key", "quiz", {})
-            self.assertEqual(request.call_count, 4)
+            study._timed_request("key", "pdf_topics", [])
+            self.assertEqual(request.call_count, 5)
 
-    def test_gemini_retries_summary_and_assignment_only_on_503(self):
+    def test_word_table_is_editable_ooxml_and_supports_six_columns(self):
+        import io
+
+        table = {"caption": "Результаты", "headers": ["№", "Показатель", "№", "Источник", "Значение", "Примечание"],
+                 "rows": [["1", "А", "2", "Б", "3", "В"]]}
+        draft = document("Курс", "1.1", "Тема", "Иванов И И", "Группа", "Специальность",
+                         [{"heading": "Таблица", "paragraphs": [], "tables": [table]}], "Материал")
+        with ZipFile(io.BytesIO(draft)) as archive:
+            xml = archive.read("word/document.xml").decode()
+        self.assertIn("<w:tbl>", xml)
+        self.assertEqual(xml.count("<w:gridCol"), 6)
+        self.assertIn("Результаты", xml)
+        self.assertIn("Примечание", xml)
+
+    def test_table_prompt_is_separate_from_plain_assignment_prompt(self):
+        self.assertIn("tables", TABLE_PROMPT)
+        self.assertIn("headers в исходном порядке", TABLE_PROMPT)
+
+    def test_gemini_retries_on_503(self):
         for kind, payload in (
+            ("quiz", {"questions": []}),
             ("pdf_topics", [("topic-1", "Тема", [b"%PDF-"])]),
-            ("assignment", ({"topic": "Тема"}, b"%PDF-")),
+            ("assignment", ({"topic": "Тема", "assignment": "Задание"}, b"%PDF-")),
         ):
             unavailable = MagicMock(status_code=503)
             success = MagicMock(status_code=200)
@@ -306,13 +328,28 @@ class LinuxRegressions(unittest.TestCase):
                 "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "[]"}]}}],
             }
             with (
-                patch("sdo_reborn.study_ai.requests.post", side_effect=[unavailable, unavailable, success]) as post,
+                patch("sdo_reborn.study_ai.requests.post", side_effect=[unavailable] * 4 + [success]) as post,
                 patch("sdo_reborn.study_ai.time.sleep") as delay,
             ):
                 self.assertEqual(StudyAI.direct("key", kind, payload), [])
-                self.assertEqual(post.call_count, 3)
-                self.assertEqual(unavailable.close.call_count, 2)
-                self.assertEqual(delay.call_args_list, [call(3), call(9)])
+                self.assertEqual(post.call_count, 5)
+                self.assertEqual(unavailable.close.call_count, 4)
+                self.assertEqual(delay.call_args_list, [call(value) for value in [6, 9, 12, 15]])
+
+    def test_exhausted_503_unlocks_manual_retry_and_403_does_not_retry(self):
+        study = StudyAI(Path("unused"))
+        with (
+            patch("sdo_reborn.study_ai.requests.post", return_value=MagicMock(status_code=503)) as post,
+            patch("sdo_reborn.study_ai.time.sleep"),
+        ):
+            with self.assertRaisesRegex(AIError, "503"):
+                study._timed_request("key", "quiz", {})
+            self.assertEqual(post.call_count, 5)
+            post.return_value = MagicMock(status_code=403)
+            post.return_value.json.return_value = {}
+            with self.assertRaises(AIError):
+                study._timed_request("key", "quiz", {})
+            self.assertEqual(post.call_count, 6)
 
     def test_pdf_summary_waits_five_minutes_and_reports_read_timeout(self):
         from requests.exceptions import ReadTimeout
@@ -360,3 +397,63 @@ class LinuxRegressions(unittest.TestCase):
             document = read_document(path)
             self.assertTrue(document.paginated)
             self.assertIn("История России", document.parts[0])
+
+
+class WholeQuizTests(unittest.TestCase):
+    @staticmethod
+    def page(index):
+        return f"""<main id="region-main">
+          <form action="/mod/quiz/processattempt.php" method="post">
+          <input type="hidden" name="sesskey" value="k">
+          <input type="hidden" name="attempt" value="42">
+          <input type="hidden" name="thispage" value="{index}">
+          <input type="hidden" name="nextpage" value="{1 if not index else -1}">
+          <div class="que multichoice"><div class="qtext">Вопрос {index}</div>
+          <label><input type="radio" name="q{index}" value="1">Да</label>
+          <label><input type="radio" name="q{index}" value="0">Нет</label></div>
+          <button>Далее</button></form></main>
+          <a class="qnbutton" href="?attempt=42&page=0">1</a>
+          <a class="qnbutton" href="?attempt=42&page=1">2</a>"""
+
+    def setUp(self):
+        self.client = MagicMock()
+        self.sections = StudentSections(self.client)
+        self.token = self.sections.forms.describe(BeautifulSoup(self.page(0), "html.parser"),
+                                                  BASE + "?attempt=42&page=0", project_content)[0]["token"]
+        self.other = SimpleNamespace(url=BASE + "?attempt=42&page=1", text=self.page(1))
+        self.client._authenticated_response.return_value = self.other
+
+    def test_reads_linked_questions_without_consuming_form(self):
+        groups = self.sections.quiz_pages(self.token)
+        self.assertEqual(groups[0]["widgets"][0]["name"], "q1")
+        self.client._authenticated_response.assert_called_once_with(self.other.url)
+        self.assertIn(self.token, self.sections.forms.pending)
+
+    def test_wrong_attempt_missing_page_and_incomplete_navigation(self):
+        for page in [self.page(0), self.page(1).replace('value="42"', 'value="43"'),
+                     self.page(1) + '<a class="qnbutton" href="?attempt=42&page=1">3</a>']:
+            self.other.text = page
+            with self.assertRaises(SDOError):
+                self.sections.quiz_pages(self.token)
+
+    def test_one_request_for_all_questions_then_local_lookup(self):
+        questions = [{"id": i, "question": str(i), "multiple": False,
+                      "options": [{"id": 0, "text": "Да"}, {"id": 1, "text": "Нет"}]} for i in range(2)]
+        answers = [{"questionId": i, "optionIds": [i]} for i in range(2)]
+        with TemporaryDirectory() as directory, patch.object(StudyAI, "direct", return_value=answers) as send:
+            path = Path(directory) / "ai.db"
+            payload = {"questions": questions}
+            result = StudyAI(path).run("a", "quiz", "all", payload, {"key": "fixture"})
+            self.assertEqual(result["data"], answers)
+            saved = StudyAI(path).run("a", "quiz", "other", {"questions": [dict(questions[1], id=0)]}, cached_only=True)
+            self.assertEqual(saved["data"], [{"questionId": 0, "optionIds": [1]}])
+            send.assert_called_once_with("fixture", "quiz", payload)
+
+    def test_mix_pdf_and_text_in_one_summary(self):
+        topics = [{"url": "a", "title": "A", "pdfs": [PDF]}, {"url": "b", "title": "B", "pdfs": [], "text": "Текст"}]
+        answers = [{"topicId": f"topic-{i}", "markdown": "Пример", "warning": ""} for i in (1, 2)]
+        with TemporaryDirectory() as directory, patch.object(StudyAI, "direct", return_value=answers) as send:
+            pdf = summary_pdf("Тема", "Материал")
+            StudyAI(Path(directory) / "ai.db").topic_summaries("a", topics, {"mode": "gemini", "key": "fixture"},
+                                                               lambda url: pdf, "generate")
+            send.assert_called_once_with("fixture", "pdf_topics", [("topic-1", "A", [pdf]), ("topic-2", "B", ["Текст"])])

@@ -11,7 +11,7 @@ binaries += [(str(root / 'build/media/libgstlibav.so'), 'gstreamer-1.0'),
 datas += [(str(root / 'build/media/SOURCE.txt'), 'gstreamer-1.0')]
 # Bundle the playback graph too: a relocated GStreamer library cannot find host plugins reliably.
 media_plugins = ('coreelements', 'playback', 'typefindfunctions', 'isomp4', 'audioconvert',
-                 'audioresample', 'audioparsers', 'autodetect', 'pulseaudio', 'volume',
+                 'audioresample', 'audioparsers', 'wavparse', 'autodetect', 'pulseaudio', 'volume',
                  'videoconvertscale', 'app', 'matroska', 'ogg', 'vorbis', 'opus', 'vpx')
 binaries += [(f'/usr/lib/gstreamer-1.0/libgst{name}.so', 'gstreamer-1.0') for name in media_plugins]
 

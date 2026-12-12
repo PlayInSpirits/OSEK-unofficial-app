@@ -25,6 +25,9 @@ def main():
         subprocess.run(['gst-launch-1.0', '-q', 'filesrc', f'location={sample}', '!', 'qtdemux', '!',
                         'avdec_aac', '!', 'audioconvert', '!', 'fakesink'],
                        env=env, check=True, timeout=30)
+        for sound in (internal / 'web/sounds').glob('*.wav'):
+            subprocess.run(['gst-launch-1.0', '-q', 'filesrc', f'location={sound}', '!', 'decodebin', '!',
+                            'audioconvert', '!', 'fakesink'], env=env, check=True, timeout=15)
     print('Bundled AAC decoder: file verified and audio decoded successfully')
 
 

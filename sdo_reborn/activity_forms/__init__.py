@@ -10,7 +10,8 @@ from uuid import uuid4
 from bs4 import BeautifulSoup
 from requests_toolbelt.multipart.encoder import MultipartEncoder
 
-from .client import SDOError, safe_url
+from ..client import SDOError, safe_url
+from .quiz_pages import ATTEMPT, page_info
 
 UPLOAD_MODULES = {"assign", "assignauto", "assignpractice"}
 FORM_TARGETS = {f"/mod/{module}/view.php" for module in UPLOAD_MODULES}
@@ -59,6 +60,12 @@ class ActivityForms:
     def __init__(self, client):
         self.client = client
         self.pending = {}
+        self._attempts = {}
+
+    def attempt(self, token):
+        if token not in self._attempts:
+            raise SDOError("Откройте актуальную попытку теста.")
+        return self._attempts[token]
 
     def describe(self, soup, url, project):
         module = urlparse(url).path.split("/")[2]
@@ -140,8 +147,16 @@ class ActivityForms:
                 groups.append({"content": project(question, url) if question else "", "widgets": widgets, "question": bool(questions)})
             token = uuid4().hex
             self.pending[token] = (url, action, hidden, upload, allowed, buttons)
+            if questions and urlparse(url).path == ATTEMPT:
+                try:
+                    info = page_info(soup, url)
+                except SDOError:
+                    info = None
+                self._attempts[token] = (info, groups)
             while len(self.pending) > 35:
-                del self.pending[next(iter(self.pending))]
+                oldest = next(iter(self.pending))
+                del self.pending[oldest]
+                self._attempts.pop(oldest, None)
             selected_files = []
             if upload:
                 listing = upload.get("list")
@@ -197,6 +212,7 @@ class ActivityForms:
             raise SDOError("СДО отклонила файл. Проверьте формат, лимит и имя файла.")
 
     def submit(self, token, button, values, paths):
+        self._attempts.pop(token, None)
         entry = self.pending.pop(token, None)
         if not entry:
             raise SDOError("Форма устарела. Откройте её заново.")

@@ -97,7 +97,7 @@ class SessionLock:
 
 class Bridge:
     PUBLIC_METHODS = (
-        "study_ai", "study_pdf_topics", "study_assignment_doc", "lesson_pdf_page", "study_summary_page", "save_study_summary_pdf",
+        "quiz_pages", "study_ai", "study_pdf_topics", "study_assignment_doc", "lesson_pdf_page", "study_summary_page", "save_study_summary_pdf",
         "study_ai_settings", "save_study_ai_settings", "manage_study_ai_keys",
         "bootstrap", "resume", "login", "refresh", "dashboard_panel", "load_home_cache", "save_home_cache", "topics", "curriculum", "start_program", "sign_student_card",
         "programs", "student_section", "course_image", "pdf_page", "log_event",
@@ -470,6 +470,9 @@ class Bridge:
             logger.exception("study_keys_manage_failed")
             return {"ok": False, "error": "Не удалось изменить сохранённые подключения."}
 
+    def quiz_pages(self, token):
+        return self._section_operation("quiz_pages", self.student_sections.quiz_pages, token, priority=True)
+
     def study_ai(self, scope, payload, cached_only=False):
         kind = "quiz" if isinstance(payload, dict) and "questions" in payload else "question"
         return self._study_ai.run(self.client.username, kind, scope, payload, self._study_config(), cached_only)
@@ -484,7 +487,8 @@ class Bridge:
             if any(not isinstance(topic, dict) or not isinstance(topic.get("url"), str)
                    or not 1 <= len(topic["url"]) <= 1500 or not isinstance(topic.get("title"), str)
                    or not isinstance(topic.get("pdfs"), list) or len(topic["pdfs"]) > 20
-                   or (mode != "cached" and not topic["pdfs"])
+                   or not isinstance(topic.get("text", ""), str)
+                   or (mode != "cached" and not topic["pdfs"] and not topic.get("text", "").strip())
                    or any(not isinstance(url, str) or not 1 <= len(url) <= 1500 for url in topic["pdfs"])
                    for topic in topics):
                 raise AIError("Некорректные ссылки на материалы подтем.")
@@ -511,8 +515,9 @@ class Bridge:
 
         return self._section_operation("lesson_pdf", page, priority=True)
 
+    # Черновик Word: загрузка PDF, запрос Gemini и проверка данных перед записью.
     def study_assignment_doc(self, course, number, title, source_title, url, instructions, profile=None):
-        from .platforms.assignment_doc import document, filename
+        from .platforms.assignment_doc import document, filename, needs_tables
         from .study_ai import AIError
 
         username = self.client.username
@@ -543,16 +548,39 @@ class Bridge:
                 if not config.get("key"):
                     raise AIError("Выберите ключ Gemini в настройках ИИ.")
                 pdf = self.student_sections.lesson_pdf(url)
+            # ФИО и группа нужны только для локального титула.
             context = {"discipline": course, "topic": f"{number}. {title}", "specialty": student["specialty"],
                        "assignment": instructions}
             tasks = self._study_ai.assignment(config["key"], context, pdf)
             numbered = set(re.findall(r"(?im)(?:^|\n)\s*задание\s+(\d+)", instructions))
-            if (not isinstance(tasks, list) or not 1 <= len(tasks) <= 30
-                    or (numbered and len(tasks) != len(numbered))
-                    or any(not isinstance(task, dict) or not isinstance(task.get("heading"), str)
-                           or not task["heading"].strip() or not isinstance(task.get("paragraphs"), list)
-                           or not task["paragraphs"] or not all(isinstance(text, str) and text.strip()
-                                                               for text in task["paragraphs"]) for task in tasks)):
+            wants_tables = needs_tables(instructions)
+            valid_tasks = isinstance(tasks, list) and 1 <= len(tasks) <= 30 and (
+                not numbered or len(tasks) == len(numbered))
+            if valid_tasks:
+                for task in tasks:
+                    if (not isinstance(task, dict) or not isinstance(task.get("heading"), str)
+                            or not task["heading"].strip() or not isinstance(task.get("paragraphs"), list)
+                            or not all(isinstance(text, str) and text.strip() for text in task["paragraphs"])):
+                        valid_tasks = False
+                        break
+                    tables = task.get("tables", [])
+                    if not isinstance(tables, list):
+                        valid_tasks = False
+                        break
+                    for table in tables:
+                        if (not isinstance(table, dict) or ("caption" in table and not isinstance(table["caption"], str))
+                                or not isinstance(table.get("headers"), list) or not 1 <= len(table["headers"]) <= 12
+                                or not all(isinstance(value, str) and value.strip() for value in table["headers"])
+                                or not isinstance(table.get("rows"), list) or not table["rows"]
+                                or any(not isinstance(row, list) or len(row) != len(table["headers"])
+                                       or not all(isinstance(value, str) for value in row)
+                                       for row in table["rows"])):
+                            valid_tasks = False
+                            break
+                    if not task["paragraphs"] and not tables:
+                        valid_tasks = False
+                        break
+            if not valid_tasks or (wants_tables and not any(task.get("tables") for task in tasks)):
                 raise AIError("Gemini вернул неполные задания. Попробуйте ещё раз.")
             draft = document(course, number, title, student["name"], student["group"], student["specialty"], tasks, source_title)
             suggestion = filename(course, number, **student)
@@ -651,7 +679,11 @@ class Bridge:
                 self._activity_files[token] = result
                 while len(self._activity_files) > 35:
                     del self._activity_files[next(iter(self._activity_files))]
-            return {"ok": True, "names": [Path(entry).name for entry in result]}
+            try:
+                sizes = [Path(entry).stat().st_size for entry in result]
+            except OSError:
+                sizes = []
+            return {"ok": True, "names": [Path(entry).name for entry in result], "sizes": sizes}
         except SDOError as error:
             return {"ok": False, "error": str(error)}
 
@@ -951,11 +983,17 @@ class Bridge:
                 logger.warning("notification_sound_failed")
         return delivered
 
+    def _publish_inbox(self, account, kind, data):
+        if not self._quitting and account == (self.client, self.client.username):
+            payload = json.dumps([account[1], kind, data])
+            self.window.evaluate_js(f"window.refreshInbox?.(...{payload})")
+
     def _background(self):
         previous_notifications = None
         previous_unread = None
         previous_account = None
         while not self._stop.wait(120):
+            account = None
             try:
                 with self._lock.hold():
                     if not self.client.username:
@@ -965,11 +1003,18 @@ class Bridge:
                     if account != previous_account:
                         previous_notifications = previous_unread = None
                         previous_account = account
-                    items = self.client.notifications(self.client._get("/my/"))
-                current = {(item.get("title", ""), item.get("time", "")) for item in items}
+                    items = self.client.notification_snapshot(self.client._get("/my/"))
+                current = {item.get("id") or (item.get("title"), item.get("time"))
+                           for item in items["items"] if not item.get("read")}
                 if previous_notifications is not None and current - previous_notifications:
                     self._notify("Есть новые уведомления в СДО", "notification")
                 previous_notifications = current
+                self._publish_inbox(account, "notifications", items)
+            except Exception as error:
+                logger.exception("notification_poll_failed type=%s", type(error).__name__)
+                if account is None:
+                    continue
+            try:
                 with self._lock.hold():
                     if account != (self.client, self.client.username):
                         continue
@@ -980,8 +1025,9 @@ class Bridge:
                 ):
                     self._notify("Есть новые сообщения в СДО", "message")
                 previous_unread = current_unread
+                self._publish_inbox(account, "messages", conversations)
             except Exception as error:
-                logger.exception("notification_poll_failed type=%s", type(error).__name__)
+                logger.exception("message_poll_failed type=%s", type(error).__name__)
 
 
 def main():

@@ -15,6 +15,7 @@ from .activity_forms import UPLOAD_MODULES, ActivityForms
 from .client import SDOError, parse_events, safe_url
 from .library import LIBRARY_HOST, WebinarLibrary, public_url
 from .platforms import content_cache
+from .activity_forms.quiz_pages import read_other_pages
 
 PROGRAM_ACTIONS = {
     "documents": "docs",
@@ -377,6 +378,13 @@ class StudentSections:
             "quizRetry": history is not None,
             "notice": "СДО не предоставила поддерживаемую форму для этого экрана." if interactive and not forms and not quiz_review and history is None else "",
         }
+
+    def quiz_pages(self, token):
+        info, groups = self.forms.attempt(token)
+
+        def parse_forms(soup, url):
+            return ActivityForms(self.client).describe(soup, url, project_content)
+        return read_other_pages(self.client, info, groups, parse_forms)
 
     def submit_activity(self, token, button, values, paths):
         url, soup = self.forms.submit(token, button, values, paths)
