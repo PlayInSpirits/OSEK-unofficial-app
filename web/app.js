@@ -1,4 +1,26 @@
 const $ = (id) => document.getElementById(id);
+function prepareIcon(image, size) {
+  const resize = () => {
+    if (image.dataset.resized || !image.naturalWidth || !image.naturalHeight) return;
+    image.dataset.resized = 'true';
+    try {
+      const scale = Math.max(1, window.devicePixelRatio || 1);
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.round(size * scale);
+      canvas.height = Math.round(size * scale);
+      const context = canvas.getContext('2d');
+      if (!context) return;
+      context.imageSmoothingEnabled = true;
+      context.imageSmoothingQuality = 'high';
+      context.drawImage(image, 0, 0, canvas.width, canvas.height);
+      image.src = canvas.toDataURL();
+    } catch { /* Keep the original icon if canvas processing is unavailable. */ }
+  };
+  if (image.complete) resize();
+  else image.addEventListener('load', resize, {once: true});
+}
+for (const image of document.querySelectorAll('img.brand-icon')) prepareIcon(image, 96);
+for (const image of document.querySelectorAll('img.app-icon')) prepareIcon(image, 160);
 const serverLoading = 'Загружаю информацию с сервера...';
 let model = { courses: [], events: [], deadlines: [], notifications: [] };
 let currentConversation = null;
@@ -440,6 +462,18 @@ function appendBlocks(target, blocks, follow = openMaterial) {
     const panel = element('article', 'panel resource-block');
     if (block.tag === 'img') panel.classList.add('reader-book-page');
     panel.append(renderSourceNode(block, follow));
+    for (const table of panel.querySelectorAll('table')) {
+      const row = [...table.rows].find(r => r.cells.length >= 2 &&
+        [...r.cells].some(c => /^баллы$/i.test(c.textContent.trim())));
+      if (!row) continue;
+      table.classList.add('grading-table');
+      if (/^баллы$/i.test(row.cells[row.cells.length - 1].textContent.trim())) table.classList.add('score-last');
+      for (const cell of row.cells) {
+        const label = cell.textContent.trim();
+        if (/^дисциплина$/i.test(label)) cell.classList.add('grading-discipline');
+        if (/^баллы$/i.test(label)) cell.classList.add('grading-score');
+      }
+    }
     target.append(panel);
   }
 }
@@ -584,19 +618,8 @@ async function generateSectionSummaries(topics, updateStatus) {
   if (!missing.length && !saved.size) return {ok: false, error: lookupError || 'В разделе нет доступного текста или PDF.'};
   let generated = {ok: true, data: []};
   if (missing.length) {
-    const started = performance.now();
-    const updateTime = () => {
-      const elapsed = Math.floor((performance.now() - started) / 1000);
-      const time = `${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, '0')}`;
-      updateStatus(`Gemini готовит конспект… ${time}`);
-    };
-    updateTime();
-    const timer = setInterval(updateTime, 1000);
-    try {
-      generated = await api.study_pdf_topics(missing, 'generate');
-    } finally {
-      clearInterval(timer);
-    }
+    generated = await withElapsedTime(updateStatus, 'Gemini готовит конспект',
+      () => api.study_pdf_topics(missing, 'generate'));
   }
   if (!generated.ok) return generated;
   if (generated.data.some(item => item.markdown)) playInterfaceSound('ready');
@@ -1005,6 +1028,21 @@ function syncQuestionAIButtons(buttons = document.querySelectorAll('[data-questi
   }
 }
 
+async function withElapsedTime(report, label, request) {
+  const started = performance.now();
+  const tick = () => {
+    const elapsed = Math.floor((performance.now() - started) / 1000);
+    report(`${label}… ${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, '0')}`);
+  };
+  tick();
+  const timer = setInterval(tick, 1000);
+  try {
+    return await request();
+  } finally {
+    clearInterval(timer);
+  }
+}
+
 function addStudyButton(parent, title, request, apply, isQuestion = false) {
   const button = element('button', 'ghost study-ai-button', title);
   button.type = 'button';
@@ -1015,7 +1053,7 @@ function addStudyButton(parent, title, request, apply, isQuestion = false) {
   const status = element('p', 'muted study-ai-status');
   status.setAttribute('role', 'status');
   button.onclick = async () => {
-    let timer;
+    const report = message => { status.textContent = message; };
     if (isQuestion) {
       if (submittingQuiz || questionAIPending || button.dataset.ready === 'true') return;
       questionAIPending = true;
@@ -1023,17 +1061,11 @@ function addStudyButton(parent, title, request, apply, isQuestion = false) {
     } else {
       button.disabled = true;
     }
-    if (isQuestion) {
-      const start = performance.now();
-      const tick = () => {
-        const elapsed = Math.floor((performance.now() - start) / 1000);
-        status.textContent = `Gemini готовит ответ… ${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, '0')}`;
-      };
-      tick();
-      timer = setInterval(tick, 1000);
-    } else status.textContent = 'Получаю результат…';
+    if (!isQuestion) report('Получаю результат…');
     try {
-      const result = await request(message => { status.textContent = message; });
+      const result = await (isQuestion
+        ? withElapsedTime(report, 'Gemini готовит ответ', () => request(report))
+        : request(report));
       if (!result.ok) throw Error(result.error);
       apply(result.data);
       status.textContent = result.notice || (result.cached ? 'Сохранённая рекомендация ИИ' : 'Рекомендация ИИ');
@@ -1041,7 +1073,6 @@ function addStudyButton(parent, title, request, apply, isQuestion = false) {
       status.textContent = error.message;
     } finally {
       if (isQuestion) {
-        clearInterval(timer);
         questionAIPending = false;
         syncQuestionAIButtons([button]);
         syncQuestionAIButtons();
@@ -1129,32 +1160,40 @@ function requestAssignmentProfile(values) {
   });
 }
 
-function assignmentDraftButton(reading, status) {
+function assignmentDraftButton(reading, status, essayForm) {
   const number = reading.title.match(/(?:тем[аеуы]\s*)?(\d+(?:\.\d+)+)/i)?.[1];
   const options = reading.reference?.topics || [];
   const matches = number ? options.filter(item => item.title.match(/^тема\s+(\d+(?:\.\d+)+)/i)?.[1] === number) : [];
   const button = element('button', 'ghost', 'Создать черновик Word с ИИ');
   button.type = 'button';
-  button.disabled = matches.length !== 1;
+  button.disabled = !essayForm && matches.length !== 1;
   if (button.disabled) button.title = 'Не удалось однозначно определить учебный материал по номеру темы.';
   const instructions = $('reader-content').innerText.trim();
   button.onclick = async () => {
     const source = matches[0];
     const account = accountVersion;
-    const topic = source.title.replace(/^тема\s+\d+(?:\.\d+)+[. :–-]*/i, '').trim() || source.title;
-    const args = [reading.reference.course.title, number, topic, source.title, source.url, instructions];
+    const topic = essayForm ? null : source.title.replace(/^тема\s+\d+(?:\.\d+)+[. :–-]*/i, '').trim() || source.title;
+    const title = reading.title || 'Задание';
+    const args = essayForm
+      ? [reading.reference?.course?.title || '', '', title, title, '',
+         essayForm.querySelector('.activity-question-text')?.innerText.trim() || '']
+      : [reading.reference.course.title, number, topic, source.title, source.url, instructions];
     button.disabled = true;
     activityRequests += 1;
-    status.textContent = 'Открываю материал темы и готовлю черновик…';
+    status.textContent = essayForm ? 'Готовлю черновик по условию задания…' : 'Открываю материал темы и готовлю черновик…';
     try {
       const api = window.pywebview.api;
       await requireGeminiKey(message => { status.textContent = message; });
       if (account !== accountVersion || !button.isConnected) return;
-      let result = await api.study_assignment_doc(...args);
+      const generate = (...params) => withElapsedTime(
+        message => { status.textContent = message; }, 'Gemini готовит черновик Word',
+        () => api.study_assignment_doc(...params));
+      let result = await generate(...args);
       if (result.profile && account === accountVersion && button.isConnected) {
+        status.textContent = 'Уточните данные для титульного листа.';
         const student = await requestAssignmentProfile(result.profile);
         if (!student || account !== accountVersion || !button.isConnected) { status.textContent = ''; return; }
-        result = await api.study_assignment_doc(...args, student);
+        result = await generate(...args, student);
       }
       if (!result.ok) throw Error(result.error);
       if (result.saved && account === accountVersion) playInterfaceSound('ready');
@@ -1288,15 +1327,19 @@ function renderActivityForm(data, reading) {
   let files = [];
   form.addEventListener('input', () => { reading.workSaved = false; });
   const upload = data.upload && !new URL(reading.url).pathname.startsWith('/mod/quiz/');
-  const actions = upload ? element('div', 'answer-actions') : controls;
-  const needsFile = data.upload && !data.existingCount && !data.groups.some(group => group.widgets.length);
+  const quizUpload = data.upload && !upload;
+  const essay = quizUpload && data.groups.length === 1 && data.groups[0].question;
+  const actions = upload || essay ? element('div', 'answer-actions') : controls;
+  const needsFile = data.upload && !data.existingCount &&
+    !data.groups.some(group => group.widgets.some(w => !/:flagged$/.test(w.name)));
+  const attachment = document.createDocumentFragment();
   if (data.upload) {
     const heading = element('div', 'answer-heading');
     heading.append(element('h2', '', 'Ваш ответ'));
     const badge = element('span', 'answer-state');
     heading.append(badge);
-    controls.append(heading);
-    if (data.existingCount) controls.append(element('p', 'muted', data.existingFiles.join(', ') || 'На СДО уже есть вложения.'));
+    attachment.append(heading);
+    if (data.existingCount) attachment.append(element('p', 'muted', data.existingFiles.join(', ') || 'На СДО уже есть вложения.'));
     function row(kind, symbol, title, caption, button) {
       const box = element('div', 'answer-row ' + kind);
       const icon = element('span', 'answer-icon', symbol);
@@ -1304,16 +1347,16 @@ function renderActivityForm(data, reading) {
       const details = element('div', 'answer-details');
       details.append(title, caption);
       box.append(icon, details, button);
-      controls.append(box);
+      attachment.append(box);
       return box;
     }
-    if (upload) {
+    if (upload || essay) {
       form.classList.add('assignment-answer');
-      const draft = assignmentDraftButton(reading, status);
+      const draft = assignmentDraftButton(reading, status, essay ? form : null);
       const number = reading.title.match(/(?:тем[аеуы]\s*)?(\d+(?:\.\d+)+)/i)?.[1];
       draft.textContent = 'Создать черновик';
       row('answer-draft', '✧', element('strong', '', 'Черновик Word с ИИ'),
-        element('small', '', draft.disabled ? draft.title :
+        element('small', '', draft.disabled ? draft.title : essay ? 'Gemini подготовит файл по условию задания. Проверьте его и прикрепите вручную.' :
           'Gemini подготовит файл по заданию и материалам темы ' + number + '. Перед отправкой его можно проверить и изменить.'), draft);
       actions.append(element('small', '', needsFile ? 'В СДО уйдёт только прикреплённый файл' : 'Проверьте ответ перед сохранением в СДО'));
     }
@@ -1362,6 +1405,7 @@ function renderActivityForm(data, reading) {
       refreshFiles();
     };
   }
+  if (!quizUpload) controls.append(attachment);
   const quizQuestions = [];
   for (const group of data.groups) {
     const target = group.question ? element('section', 'activity-question') : controls;
@@ -1375,6 +1419,7 @@ function renderActivityForm(data, reading) {
     const choices = [];
     for (const widget of group.widgets) {
       const control = makeActivityWidget(widget);
+      if (essay && control.classList.contains("activity-flag")) continue;
       target.append(control);
       if (group.question && quizChoice(widget)) {
         choices.push({control, kind: widget.kind, text: control.querySelector('.activity-answer-caption')?.textContent.trim()});
@@ -1479,6 +1524,7 @@ function renderActivityForm(data, reading) {
       if (count) status.textContent = `Сохранённые рекомендации: ${count} из ${questions.length}.`;
     }).catch(() => {});
   }
+  if (quizUpload) controls.append(attachment);
   for (const [index, text] of data.buttons.entries()) {
     const button = element('button', 'primary', text);
     button.type = 'submit';
@@ -1487,12 +1533,12 @@ function renderActivityForm(data, reading) {
     button.disabled = needsFile && !files.length;
     actions.append(button);
   }
-  if (upload) controls.append(actions);
+  if (upload || essay) controls.append(actions);
   form.append(controls, status);
-  if (new URL(reading.url).pathname.startsWith('/mod/quiz/')) prepareQuiz(form, controls);
+  if ((!quizUpload || data.groups.length > 1) && new URL(reading.url).pathname.startsWith('/mod/quiz/')) prepareQuiz(form, controls);
   form.addEventListener('submit', async event => {
     event.preventDefault();
-    if (data.upload && !files.length && !data.existingCount && !data.groups.some(group => group.widgets.length)) {
+    if (needsFile && !files.length) {
       status.textContent = 'Выберите файл для ответа.';
       return;
     }

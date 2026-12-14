@@ -4,6 +4,7 @@ import base64
 import hashlib
 import io
 import os
+import re
 import subprocess
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlparse
@@ -49,7 +50,14 @@ class StudentFiles:
 
     def image(self, url):
         url = safe_url(url)
-        if not urlparse(url).path.startswith(("/pluginfile.php/", "/theme/")):
+        parsed = urlparse(url)
+        fallback = re.sub(r"(/pluginfile\.php/.*/user/icon/.*/)(?:f2|f3)$", r"\g<1>f1", parsed.path)
+        if fallback != parsed.path:
+            try:
+                return self.image(parsed._replace(path=fallback).geturl())
+            except SDOError:
+                pass
+        if not parsed.path.startswith(("/pluginfile.php/", "/theme/")):
             raise SDOError("Адрес изображения СДО не поддерживается")
         path = urlparse(url).path
         reusable = "/user/icon/" in path or "/mod_gbooks/pages/" in path

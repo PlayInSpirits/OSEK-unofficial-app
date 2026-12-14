@@ -457,3 +457,61 @@ class WholeQuizTests(unittest.TestCase):
             StudyAI(Path(directory) / "ai.db").topic_summaries("a", topics, {"mode": "gemini", "key": "fixture"},
                                                                lambda url: pdf, "generate")
             send.assert_called_once_with("fixture", "pdf_topics", [("topic-1", "A", [pdf]), ("topic-2", "B", ["Текст"])])
+
+class EssayAttachmentTests(unittest.TestCase):
+    def test_attachment_manager_bound_to_question_not_editor(self):
+        html = """<main id="region-main">
+          <form method="post" action="/mod/quiz/processattempt.php">
+          <input type="hidden" name="sesskey" value="k">
+          <div class="que essay"><div class="qtext">Задание</div>
+          <input type="hidden" name="q12:1_attachments" value="42">
+          <input type="checkbox" name="q12:1_:flagged"><div class="filemanager"></div></div>
+          <input type="submit" value="Закончить попытку..."></form>
+          <script>M.form_filemanager.init(Y, {"itemid":42,"maxfiles":1});</script></main>"""
+        forms = ActivityForms(MagicMock())
+        def describe(source):
+            return forms.describe(BeautifulSoup(source, "html.parser"), BASE + "?attempt=12", project_content)
+        form, = describe(html)
+        self.assertTrue(form["upload"])
+        self.assertEqual(forms.upload_limit(form["token"]), 1)
+        self.assertTrue(form["groups"][0]["content"])
+        self.assertEqual(describe(html.replace('value="42"', 'value="43"')), [])
+
+    def test_draft_without_course_or_pdf_excludes_upload_step(self):
+        bridge = SimpleNamespace(client=MagicMock(), _lock=MagicMock(), _study_config=MagicMock(),
+                                 _study_ai=MagicMock(), window=MagicMock(), student_sections=MagicMock())
+        bridge.client.username = "test"
+        bridge._study_config.return_value = {"key": "fixture"}
+        bridge._study_ai.assignment.return_value = [{"heading": "Ответ", "paragraphs": ["Пример"]}]
+        with TemporaryDirectory() as tmp, patch.object(app.content_cache, "store"), patch.object(app.subprocess, "Popen"):
+            path = Path(tmp) / "draft.docx"
+            bridge.window.create_file_dialog.return_value = str(path)
+            for title, system in [("Задание 1", "СДО"), ("Задание 2*", "SDO")]:
+                instructions = f"5. Смысловой вопрос\n4. Название файла\n5. Загрузите файл ответа в {system} и отправьте на проверку."
+                result = app.Bridge.study_assignment_doc(bridge, "", "", title, title, "", instructions,
+                    {"name":"Тест Пример", "group":"1", "specialty":"Пример"})
+                self.assertTrue(result.get("saved"), result)
+                _, context, material = bridge._study_ai.assignment.call_args.args
+                self.assertIsNone(material)
+                self.assertEqual(context, {"topic":title, "assignment":"5. Смысловой вопрос\n4. Название файла"})
+                with ZipFile(path) as doc:
+                    self.assertIn(title, doc.read("word/document.xml").decode())
+            bridge.student_sections.lesson_pdf.assert_not_called()
+
+
+class AvatarResolutionTests(unittest.TestCase):
+    def test_large_avatar_preferred_and_reused(self):
+        small = "https://sdo.i-spo.ru/pluginfile.php/7/user/icon/boost/f2?rev=9"
+        large = small.replace("/f2?", "/f1?")
+        files = StudentFiles(SimpleNamespace(username="test"))
+        with TemporaryDirectory() as tmp, patch("sdo_reborn.platforms.content_cache.LOG_DIR", Path(tmp)), \
+                patch.object(files, "_download", return_value=Path("web/icon.png").read_bytes()) as download:
+            self.assertEqual(files.image(small), files.image(large))
+            download.assert_called_once_with(large, 12 * 1024 * 1024)
+
+    def test_invalid_full_size_falls_back_to_original_photo(self):
+        small = "https://sdo.i-spo.ru/pluginfile.php/7/user/icon/boost/f3"
+        files = StudentFiles(SimpleNamespace(username=""))
+        with patch.object(files, "_download", side_effect=[b"bad", Path("web/icon.png").read_bytes()]) as download:
+            self.assertTrue(files.image(small).startswith("data:image/png"))
+            self.assertEqual([args[0][0] for args in download.call_args_list], [small[:-1]+"1", small])

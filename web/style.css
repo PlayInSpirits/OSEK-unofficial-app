@@ -1522,3 +1522,94 @@ body[data-theme=graphite] .app .quiz-actions .primary { background:#edc98e; colo
 .answer-row button, .answer-actions button { margin:0; }
 .assignment-answer .answer-draft button { color:var(--desk-link); }
 .assignment-answer p[role=status]:empty { display:none; }
+
+#reader-content .grading-table { table-layout:auto; min-width:36em; }
+#reader-content .grading-table :is(td,th) { overflow-wrap:normal; word-break:normal; }
+#reader-content .grading-table .grading-discipline { min-width:10em; width:18%; }
+#reader-content .grading-table .grading-score { min-width:6em; width:8%; }
+#reader-content .grading-table tr > :last-child { white-space:normal; font-variant-numeric:tabular-nums; }
+#reader-content .grading-table tr > .grading-score,
+#reader-content .grading-table.score-last tr:has(> :nth-child(2)) > :last-child:not([colspan]) { text-align:center; }
+
+/* Motion is decorative. All controls remain usable throughout transitions. */
+@media (prefers-reduced-motion: no-preference) {
+  :root { --enter: cubic-bezier(.18,.8,.24,1); --settle: cubic-bezier(.22,1.42,.45,1); }
+  @keyframes reveal {
+    from { opacity:0; translate:0 9px; }
+    to { opacity:1; translate:0 0; }
+  }
+  @keyframes mark-arrival {
+    0% { opacity:0; rotate:-12deg; scale:.76; }
+    65% { opacity:1; rotate:3deg; scale:1.04; }
+    100% { rotate:0deg; scale:1; }
+  }
+  @keyframes pop {
+    from { opacity:0; scale:.86; }
+    to { opacity:1; scale:1; }
+  }
+  @keyframes veil { from { opacity:0; } }
+  @keyframes fill-bar { from { clip-path:inset(0 100% 0 0); } to { clip-path:inset(0); } }
+  @keyframes signal {
+    0%,100% { rotate:0deg; }
+    30% { rotate:13deg; }
+    62% { rotate:-8deg; }
+  }
+  @keyframes sheen {
+    from { translate:-120% 0; }
+    to { translate:120% 0; }
+  }
+  .app-icon, .brand-icon { animation:mark-arrival 510ms var(--enter) backwards; transition: rotate 330ms var(--settle), scale 300ms var(--settle); }
+  .app-brand:hover .brand-icon, .app-icon:hover { rotate:-5deg; scale:1.06; }
+  .app-header .nav-icon { transition:translate 220ms var(--settle), scale 220ms var(--settle); }
+  .app-header :is(summary,.nav):hover .nav-icon { translate:0 -1px; scale:1.08; }
+  .app-header .nav.active .nav-icon, .quick-count:not(.hidden),
+  .theme-option:has(input:checked) .theme-option-check, .quiz-ai-label,
+  .calendar-day[aria-pressed=true], .answer-state { animation:pop 260ms var(--settle); }
+  .quick-icon[data-page=notifications]:hover svg { transform-origin:50% 20%; animation:signal 390ms ease-out; }
+  .app-header details[open] > .nav-popover {
+    transform-origin:top center;
+    animation:popover-motion 175ms var(--enter);
+  }
+  @keyframes popover-motion { from { opacity:0; translate:0 -5px; scale:.97; } }
+  .page > .heading, .study-hero, .dashboard-calendar, .dashboard-cards > .panel,
+  .course-grid > .course-card:nth-child(-n+12), .reader .activity-question:not(.hidden),
+  .reader .answer-row, .reader .resource-block:first-child, .quiz-index, .reference-section:first-child,
+  .message:not(.hidden), .message-bubble:last-child, #return-to-quiz:not(.hidden),
+  .settings > .setting, .key-guide[open] > ol, .login-card form {
+    animation:reveal 260ms var(--enter) backwards;
+  }
+  .dashboard-cards > .panel:nth-child(1), .answer-draft, .course-grid > :nth-child(2) { animation-delay:35ms; }
+  .dashboard-cards > .panel:nth-child(2), .answer-file, .course-grid > :nth-child(3) { animation-delay:65ms; }
+  .dashboard-cards > .panel:nth-child(3), .dashboard-calendar, .course-grid > :nth-child(4) { animation-delay:90ms; }
+  .dashboard-cards > .panel:nth-child(4), .course-grid > :nth-child(n+5) { animation-delay:115ms; }
+  .study-hero { position:relative; overflow:hidden; }
+  .study-hero::after {
+    content:""; position:absolute; inset:0; pointer-events:none;
+    background:linear-gradient(112deg,transparent 35%,rgb(255 255 255 / 7%),transparent 65%);
+    animation:sheen 900ms var(--enter) 150ms both;
+  }
+  dialog[open]:not(.lecture-fullscreen) { animation:reveal 210ms var(--enter); }
+  dialog[open]::backdrop { animation:veil 200ms ease-out; }
+  .study-progress { animation:fill-bar 430ms var(--enter); }
+  progress::-webkit-progress-value { transition:width 270ms var(--enter); }
+  button, summary, .internal-link, .theme-option, .activity-choice, .answer-row, .course-card,
+  .setting input, input, textarea, select {
+    transition:background-color 160ms ease, color 160ms ease, border-color 160ms ease,
+      box-shadow 180ms ease, opacity 160ms ease, scale 190ms var(--settle), translate 210ms var(--enter);
+  }
+  .primary:enabled:hover, .answer-row button:enabled:hover, .theme-option:hover {
+    translate:0 -1px; box-shadow:0 4px 10px rgb(0 0 0 / 12%);
+  }
+  button.course-card:enabled:hover { translate:0 -3px; box-shadow:0 7px 16px rgb(0 0 0 / 14%); }
+  .internal-link:hover, .conversation-row:enabled:hover { translate:2px 0; }
+  button:enabled:active, .theme-option:active, .app-header summary:active {
+    scale:.965; transition-duration:75ms;
+  }
+  .activity-choice:active, .course-card:active { scale:.992; }
+  .answer-draft:has(button:enabled:hover) .answer-icon { animation:mark-arrival 420ms var(--enter); }
+  .answer-file:has(button:not(.hidden)[aria-label]) .answer-icon { animation:pop 260ms var(--settle); }
+  .activity-choice.study-ai-suggested { animation:veil 290ms ease-out; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .app .spinner, .login-card .spinner { animation:none; }
+}

@@ -522,9 +522,14 @@ class Bridge:
 
         username = self.client.username
         try:
-            values = (course, number, title, source_title, url, instructions)
+            essay = number == "" and url == "" and isinstance(course, str)
+            if essay and isinstance(instructions, str):
+                instructions = re.sub(
+                    r"(?im)^[ \t]*(?:5[.)]\s*)?загрузите\s+файл\s+ответа\s+в\s+(?:сдо|sdo)\s+и\s+отправьте\s+на\s+проверку[.!]?[ \t]*$",
+                    "", instructions.replace("\xa0", " ").replace("\r", "")).strip()
+            values = (title, source_title, instructions) if essay else (course, number, title, source_title, url, instructions)
             if (not username or any(not isinstance(value, str) or not value.strip() for value in values)
-                    or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", number)
+                    or (not essay and not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", number))
                     or len(instructions) > 16000 or any(len(value) > 1500 for value in values[:-1])):
                 raise AIError("Укажите дисциплину, номер темы, учебный материал и задания.")
             fields = ("name", "group", "specialty")
@@ -547,10 +552,12 @@ class Bridge:
                 config = self._study_config()
                 if not config.get("key"):
                     raise AIError("Выберите ключ Gemini в настройках ИИ.")
-                pdf = self.student_sections.lesson_pdf(url)
+                pdf = None if essay else self.student_sections.lesson_pdf(url)
             # ФИО и группа нужны только для локального титула.
             context = {"discipline": course, "topic": f"{number}. {title}", "specialty": student["specialty"],
                        "assignment": instructions}
+            if essay:
+                context = {"topic": title, "assignment": instructions}
             tasks = self._study_ai.assignment(config["key"], context, pdf)
             numbered = set(re.findall(r"(?im)(?:^|\n)\s*задание\s+(\d+)", instructions))
             wants_tables = needs_tables(instructions)
@@ -583,7 +590,7 @@ class Bridge:
             if not valid_tasks or (wants_tables and not any(task.get("tables") for task in tasks)):
                 raise AIError("Gemini вернул неполные задания. Попробуйте ещё раз.")
             draft = document(course, number, title, student["name"], student["group"], student["specialty"], tasks, source_title)
-            suggestion = filename(course, number, **student)
+            suggestion = filename(course, number, **student, assignment=title if essay else "")
             if self.client.username != username:
                 raise AIError("Учётная запись изменилась.")
             selected = self.window.create_file_dialog(webview.FileDialog.SAVE, save_filename=suggestion,

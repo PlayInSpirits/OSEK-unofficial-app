@@ -196,7 +196,7 @@ class StudyAI:
             body = {"systemInstruction": {"parts": [{"text": prompt}]},
                     "contents": [{"parts": input_parts}], "generationConfig": generation}
             delays = (0, 6, 9, 12, 15)
-            read_timeout = 300 if kind == "pdf_topics" else 150 if attachments or kind == "quiz" else 45
+            read_timeout = 300 if kind == "pdf_topics" else 150 if attachments or kind in {"quiz", "assignment"} else 45
             for attempt, delay in enumerate(delays, 1):
                 if delay:
                     time.sleep(delay)
@@ -257,7 +257,7 @@ class StudyAI:
 
             prompt = TABLE_PROMPT if needs_tables(context.get("assignment", "")) else PROMPT
             return json.loads(call(prompt, json.dumps(context, ensure_ascii=False), 9500,
-                                   attachments=[("material", context["topic"], [pdf])]))
+                                   attachments=[("material", context["topic"], [pdf])] if pdf is not None else None))
         if kind == "pdf_topics":
             return json.loads(call(PDF_PROMPT, "Подготовь конспекты на русском.", 32000, attachments=payload))
         text = payload["text"]

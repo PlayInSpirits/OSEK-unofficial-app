@@ -107,7 +107,16 @@ class ActivityForms:
             hidden = {x["name"]: x.get("value", "") for x in form.select('input[type="hidden"][name]:not([disabled])')}
             if not hidden.get("sesskey"):
                 continue
-            upload = next((managers[value] for field, value in hidden.items() if field != "sesskey" and value in managers and ("files" in field or "filemanager" in field)), None)
+            if path == "/mod/quiz/processattempt.php":
+                attachments = form.select('.que.essay input[type="hidden"][name$="_attachments"]')
+                if len(attachments) > 1 or len(form.select(".filemanager")) > 1:
+                    continue
+                upload = managers.get(attachments[0].get("value")) if attachments else None
+                if attachments and not upload:
+                    continue
+            else:
+                upload = next((managers[value] for field, value in hidden.items()
+                               if value in managers and ("files" in field or "filemanager" in field)), None)
             if form.select_one(".filemanager") and not upload:
                 continue
             questions = form.select(".que")
