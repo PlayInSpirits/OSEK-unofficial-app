@@ -108,7 +108,11 @@ class SDOClient:
                 "sdo_response method=%s status=%d ms=%d",
                 method, response.status_code, (time.monotonic() - started) * 1000,
             )
-            self._last_request = time.monotonic()
+            if (method.upper() == "GET" and urlparse(url).path == "/course/view.php"
+                    and not stream and response.status_code == 200 and not response.is_redirect):
+                self._last_request = started
+            else:
+                self._last_request = time.monotonic()
             if response.is_redirect:
                 location = response.headers.get("Location", "")
                 response.close()

@@ -1,26 +1,4 @@
 const $ = (id) => document.getElementById(id);
-function prepareIcon(image, size) {
-  const resize = () => {
-    if (image.dataset.resized || !image.naturalWidth || !image.naturalHeight) return;
-    image.dataset.resized = 'true';
-    try {
-      const scale = Math.max(1, window.devicePixelRatio || 1);
-      const canvas = document.createElement('canvas');
-      canvas.width = Math.round(size * scale);
-      canvas.height = Math.round(size * scale);
-      const context = canvas.getContext('2d');
-      if (!context) return;
-      context.imageSmoothingEnabled = true;
-      context.imageSmoothingQuality = 'high';
-      context.drawImage(image, 0, 0, canvas.width, canvas.height);
-      image.src = canvas.toDataURL();
-    } catch { /* Keep the original icon if canvas processing is unavailable. */ }
-  };
-  if (image.complete) resize();
-  else image.addEventListener('load', resize, {once: true});
-}
-for (const image of document.querySelectorAll('img.brand-icon')) prepareIcon(image, 96);
-for (const image of document.querySelectorAll('img.app-icon')) prepareIcon(image, 160);
 const serverLoading = 'Загружаю информацию с сервера...';
 let model = { courses: [], events: [], deadlines: [], notifications: [] };
 let currentConversation = null;
@@ -156,6 +134,18 @@ function animateIn(node) {
     {opacity: 0, transform: 'translateY(7px)'},
     {opacity: 1, transform: 'translateY(0)'},
   ], {id: 'osek-enter', duration: 170, easing: 'ease-out'});
+}
+
+// Reveal the actual response, even when the heading appeared much earlier.
+// No transforms on text, SVGs or photos. A newer response replaces the previous animation.
+function revealContent(node, delay = 0) {
+  if (!node.animate || node.closest('.hidden') || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  for (const animation of node.getAnimations()) {
+    if (animation.id === 'osek-content') animation.cancel();
+  }
+  node.animate([{opacity: 0}, {opacity: 1}], {
+    id: 'osek-content', duration: 310, delay, fill: 'backwards', easing: 'cubic-bezier(.22,.6,.35,1)'
+  });
 }
 
 function renderNotificationCount() {
@@ -297,6 +287,7 @@ function showPage(page, program = '') {
   document.querySelectorAll('.page').forEach(node => node.classList.toggle('hidden', node.id !== 'page-' + page));
   document.querySelectorAll('.nav').forEach(node => node.classList.toggle('active', node.dataset.page === page || page === 'course' && node.dataset.page === 'courses'));
   document.querySelector('main.content').scrollTop = 0;
+  if (page === 'home') queueProgress();
   if (page === 'curriculum') loadCurriculum(program || $('nav-program').value);
   if (page === 'messages' && !messagesLoaded) loadConversations();
   if (page === 'settings') loadAISettings().catch(() => { $('ai-settings-status').textContent = 'Не удалось прочитать настройки ИИ.'; });
@@ -394,6 +385,7 @@ function renderLectureVideo(video) {
 
 async function showResource(section, title = '', url = '', program = '') {
   const version = ++resourceVersion;
+  const switching = !$('page-resources').classList.contains('hidden') && activeResource !== section;
   activeResource = section;
   showPage('resources');
   logAction('tab', section);
@@ -402,6 +394,8 @@ async function showResource(section, title = '', url = '', program = '') {
   });
   const content = $('resource-content');
   $('resource-title').textContent = title || sectionTitles[section];
+  let painted = false;
+  if (switching) revealContent($('resource-title'));
   const paint = data => {
     content.replaceChildren();
     if (data.title && !title) $('resource-title').textContent = data.title;
@@ -409,12 +403,15 @@ async function showResource(section, title = '', url = '', program = '') {
     else if (section === 'webinars') renderWebinars(data);
     else if (section === 'library') renderLibrary(data);
     else appendBlocks(content, data.blocks);
+    if (!painted) revealContent(content);
+    painted = true;
   };
   if (section === 'contacts') {
     $('resource-program-label').classList.add('hidden');
     $('resource-status').textContent = '';
     content.replaceChildren();
     renderCollegeContacts();
+    revealContent(content);
     return;
   }
   let cached;
@@ -838,6 +835,7 @@ async function renderReader() {
     if (!result.ok) throw Error(result.error);
     if (reading.section === 'pdf') renderPdf(result.data, reading);
     else paintReader(result.data, reading);
+    if (!reading.scroll && !content.querySelector('.activity-question')) revealContent(content);
     if (reading.section === 'pdf') $('reader-status').textContent = '';
     document.querySelector('main.content').scrollTop = reading.scroll;
   } catch (error) {
@@ -1099,6 +1097,7 @@ function makeActivityWidget(widget) {
   input.value = widget.value;
   if (widget.kind === 'radio' || widget.kind === 'checkbox') {
     input.checked = widget.checked;
+    if (isClearChoice(widget)) label.classList.add('clear-choice');
     label.classList.add('activity-choice');
     if (widget.kind === 'checkbox' && (/:flagged$/i.test(widget.name) ||
         /отметить вопрос|снять отметку|flag question/i.test(widget.label))) {
@@ -1160,11 +1159,21 @@ function requestAssignmentProfile(values) {
   });
 }
 
-function assignmentDraftButton(reading, status, essayForm) {
+function draftFormat(data, instructions) {
+  const formats = (data.allowedExtensions || []).map(ext => ext.toLowerCase());
+  if (formats.length && !formats.includes('.docx')) return formats.includes('.pdf') ? 'pdf' : null;
+  if (formats.length && !formats.includes('.pdf')) return 'docx';
+  const rules = (data.uploadRules || '') + '\n' + instructions;
+  const requested = rules.match(/(?:в формате|формат(?: файла| ответа)?|сохраните в|загрузите|прикрепите)\s*[:–-]?\s*(?:файл\s+)?\.?(pdf|docx|word)\b/i);
+  return requested?.[1].toLowerCase() === 'pdf' ? 'pdf' : 'docx';
+}
+
+function assignmentDraftButton(reading, status, essayForm, output, rules) {
+  const format = output === 'pdf' ? 'PDF' : 'Word';
   const number = reading.title.match(/(?:тем[аеуы]\s*)?(\d+(?:\.\d+)+)/i)?.[1];
   const options = reading.reference?.topics || [];
   const matches = number ? options.filter(item => item.title.match(/^тема\s+(\d+(?:\.\d+)+)/i)?.[1] === number) : [];
-  const button = element('button', 'ghost', 'Создать черновик Word с ИИ');
+  const button = element('button', 'ghost', 'Создать черновик ' + format + ' с ИИ');
   button.type = 'button';
   button.disabled = !essayForm && matches.length !== 1;
   if (button.disabled) button.title = 'Не удалось однозначно определить учебный материал по номеру темы.';
@@ -1185,20 +1194,25 @@ function assignmentDraftButton(reading, status, essayForm) {
       const api = window.pywebview.api;
       await requireGeminiKey(message => { status.textContent = message; });
       if (account !== accountVersion || !button.isConnected) return;
-      const generate = (...params) => withElapsedTime(
-        message => { status.textContent = message; }, 'Gemini готовит черновик Word',
-        () => api.study_assignment_doc(...params));
-      let result = await generate(...args);
+      const generate = (student = null) => withElapsedTime(
+        message => { status.textContent = message; }, 'Gemini готовит черновик ' + format,
+        () => api.study_assignment_doc(...args, student, output));
+      let result = await generate();
       if (result.profile && account === accountVersion && button.isConnected) {
         status.textContent = 'Уточните данные для титульного листа.';
         const student = await requestAssignmentProfile(result.profile);
         if (!student || account !== accountVersion || !button.isConnected) { status.textContent = ''; return; }
-        result = await generate(...args, student);
+        result = await generate(student);
       }
       if (!result.ok) throw Error(result.error);
       if (result.saved && account === accountVersion) playInterfaceSound('ready');
       status.textContent = !result.saved ? 'Сохранение отменено.' : result.opened
-        ? 'Черновик сохранён и передан редактору Word.' : 'Черновик сохранён. Откройте его в редакторе Word.';
+        ? 'Черновик ' + format + ' сохранён и передан на открытие.' : 'Черновик ' + format + ' сохранён. Откройте файл вручную.';
+      const limit = rules?.match(/pdf[^.\n]{0,100}?не более\s+(\d+)\s+страниц/i);
+      if (result.pages && limit && result.pages > Number(limit[1])) {
+        status.textContent += ' В PDF ' + result.pages + ' стр. Лимит СДО — ' + limit[1] + '. ' +
+          (/\.zip/i.test(rules) ? 'Упакуйте PDF в ZIP.' : 'Сократите документ перед отправкой.');
+      }
     } catch (error) {
       status.textContent = error.message;
     } finally {
@@ -1219,6 +1233,10 @@ function mountQuizPanels() {
   $('reader-layout').classList.toggle('reader-split', Boolean(form || courseReference));
 }
 
+function isFinish(button) {
+  return /закончить попытку|завершить попытку|finish attempt/i.test(button?.textContent || '');
+}
+
 function prepareQuiz(form, controls) {
   const cards = [...controls.querySelectorAll('.activity-question')];
   if (!cards.length) return;
@@ -1228,7 +1246,7 @@ function prepareQuiz(form, controls) {
   form.questionMap = map;
   const grid = element('div', 'quiz-numbers');
   map.append(element('h2', '', 'Вопросы теста'), grid,
-    element('small', 'muted', '✓ Есть ответ　 ⚑ Отмечен'));
+    element('small', 'muted', '✓ Есть ответ　 ≠ Расхождение с ИИ　 ⚑ Отмечен'));
   const line = element('div', 'quiz-metrics');
   const position = element('strong');
   const filled = element('span', 'muted');
@@ -1265,14 +1283,18 @@ function prepareQuiz(form, controls) {
     cards.forEach((card, i) => {
       const marked = Boolean(card.querySelector('.activity-flag input:checked'));
       const answered = [...card.querySelectorAll('input,textarea,select')].some(input =>
-        !input.closest('.activity-flag') && (['checkbox','radio'].includes(input.type) ? input.checked :
+        !input.closest('.activity-flag,.clear-choice') && (['checkbox','radio'].includes(input.type) ? input.checked :
           input.value.trim() && !(input.tagName === 'SELECT' && input.value === '0')));
       if (answered) count++;
       const button = buttons[i];
-      button.classList.toggle('answered', answered);
+      const differs = answered && card.querySelector('.study-ai-suggested') &&
+        [...card.querySelectorAll('.activity-choice:not(.activity-flag,.clear-choice)')].some(choice =>
+          choice.querySelector('input').checked !== choice.classList.contains('study-ai-suggested'));
+      button.classList.toggle('answered', answered && !differs);
+      button.classList.toggle('differs', Boolean(differs));
       button.classList.toggle('flagged', marked);
       button.setAttribute('aria-current', i === current ? 'step' : 'false');
-      button.setAttribute('aria-label', 'Вопрос ' + (i + 1) + (answered ? ', есть ответ' : '') + (marked ? ', отмечен' : ''));
+      button.setAttribute('aria-label', 'Вопрос ' + (i + 1) + (differs ? ', расхождение с ИИ' : answered ? ', есть ответ' : ', нет ответа') + (marked ? ', отмечен' : ''));
     });
     progress.value = count;
     filled.textContent = `Отвечено ${count} из ${cards.length}`;
@@ -1283,7 +1305,7 @@ function prepareQuiz(form, controls) {
     cards.forEach((card, i) => card.classList.toggle('hidden', i !== index));
     previous.disabled = !index;
     next.classList.toggle('hidden', index === cards.length - 1);
-    submitters.forEach(button => button.classList.toggle('hidden', index !== cards.length - 1));
+    submitters.forEach(button => button.classList.toggle('hidden', index !== cards.length - 1 && !isFinish(button)));
     position.textContent = `Вопрос ${index + 1} из ${cards.length}`;
     update();
     if (focus) {
@@ -1295,8 +1317,9 @@ function prepareQuiz(form, controls) {
   previous.onclick = () => select(current - 1);
   next.onclick = () => select(current + 1);
   form.addEventListener('input', update);
+  form.addEventListener('suggestions', update);
   form.addEventListener('submit', event => {
-    if (current < cards.length - 1) {
+    if (current < cards.length - 1 && !isFinish(event.submitter)) {
       event.preventDefault();
       event.stopImmediatePropagation();
       select(current + 1);
@@ -1305,18 +1328,24 @@ function prepareQuiz(form, controls) {
   select(0, false);
 }
 
+function isClearChoice(widget) {
+  return widget.kind === 'radio' && (String(widget.value) === '-1' ||
+    /^(очистить мой выбор|сбросить выбор|clear my choice)$/i.test((widget.label || '').trim()));
+}
+
 function quizChoice(widget) {
-  return ['radio','checkbox'].includes(widget.kind) && !/:flagged$/i.test(widget.name)
+  return ['radio','checkbox'].includes(widget.kind) && !isClearChoice(widget) && !/:flagged$/i.test(widget.name)
     && !/отметить вопрос|снять отметку|flag question/i.test(widget.label);
 }
 
+function targetText(node) {
+  return typeof node === 'string' ? node : (node?.children || []).map(targetText).join('');
+}
+
 function otherQuizQuestion(group, id) {
-  function text(node) {
-    return typeof node === 'string' ? node : (node?.children || []).map(text).join('');
-  }
   const options = group.widgets.filter(quizChoice);
-  return {id, question: text(group.content).trim(), multiple: options.every(o => o.kind === 'checkbox'),
-    options: options.map((o, index) => ({id:index, text:(o.caption?.length ? o.caption.map(text).join('') : o.label).trim()}))};
+  return {id, question: targetText(group.content).trim(), multiple: options.every(o => o.kind === 'checkbox'),
+    options: options.map((o, index) => ({id:index, text:(o.caption?.length ? o.caption.map(targetText).join('') : o.label).trim()}))};
 }
 
 function renderActivityForm(data, reading) {
@@ -1339,6 +1368,13 @@ function renderActivityForm(data, reading) {
     const badge = element('span', 'answer-state');
     heading.append(badge);
     attachment.append(heading);
+    const formats = data.allowedExtensions || [];
+    const limits = [];
+    if (formats.length) limits.push('Допустимые форматы ' + formats.join(', '));
+    if (data.maxFiles > 0) limits.push(data.maxFiles === 1 ? 'Один файл' : 'Максимум файлов — ' + data.maxFiles);
+    if (data.maxBytes > 0) limits.push(data.maxBytes >= 1073741824 ? 'До ' + (data.maxBytes / 1073741824).toLocaleString('ru-RU') + ' ГБ' : 'До ' + (data.maxBytes / 1048576).toLocaleString('ru-RU') + ' МБ');
+    if (limits.length) attachment.append(element('strong', 'upload-limits', limits.join(' · ')));
+    if (data.uploadRules) attachment.append(element('p', 'upload-rules', data.uploadRules));
     if (data.existingCount) attachment.append(element('p', 'muted', data.existingFiles.join(', ') || 'На СДО уже есть вложения.'));
     function row(kind, symbol, title, caption, button) {
       const box = element('div', 'answer-row ' + kind);
@@ -1350,15 +1386,16 @@ function renderActivityForm(data, reading) {
       attachment.append(box);
       return box;
     }
-    if (upload || essay) {
+    const output = draftFormat(data, essay ? targetText(data.groups[0].content) : $('reader-content').innerText);
+    if ((upload || essay) && output) {
       form.classList.add('assignment-answer');
-      const draft = assignmentDraftButton(reading, status, essay ? form : null);
+      const draft = assignmentDraftButton(reading, status, essay ? form : null, output, data.uploadRules);
       const number = reading.title.match(/(?:тем[аеуы]\s*)?(\d+(?:\.\d+)+)/i)?.[1];
       draft.textContent = 'Создать черновик';
-      row('answer-draft', '✧', element('strong', '', 'Черновик Word с ИИ'),
+      row('answer-draft', '✧', element('strong', '', output === 'pdf' ? 'Черновик PDF с ИИ' : 'Черновик Word с ИИ'),
         element('small', '', draft.disabled ? draft.title : essay ? 'Gemini подготовит файл по условию задания. Проверьте его и прикрепите вручную.' :
           'Gemini подготовит файл по заданию и материалам темы ' + number + '. Перед отправкой его можно проверить и изменить.'), draft);
-      actions.append(element('small', '', needsFile ? 'В СДО уйдёт только прикреплённый файл' : 'Проверьте ответ перед сохранением в СДО'));
+      actions.append(element('small', '', essay ? 'Проверьте вложение перед завершением попытки' : needsFile ? 'В СДО уйдёт только прикреплённый файл' : 'Проверьте ответ перед сохранением в СДО'));
     }
     const pick = element('button', 'ghost', 'Прикрепить файл');
     pick.type = 'button';
@@ -1379,7 +1416,7 @@ function renderActivityForm(data, reading) {
       hint.textContent = chosen ? size + 'Выбрано файлов: ' + files.length : full ? 'Удалите старое вложение в СДО для замены' : 'Прикрепите готовый ответ с компьютера';
       pick.textContent = chosen ? 'Заменить' : 'Прикрепить файл';
       remove.classList.toggle('hidden', !chosen);
-      for (const button of actions.querySelectorAll('button[type=submit]')) button.disabled = needsFile && !chosen;
+      for (const button of actions.querySelectorAll('button[type=submit]')) button.disabled = needsFile && !chosen && !(quizUpload && isFinish(button));
     }
     refreshFiles();
     pick.onclick = async () => {
@@ -1389,6 +1426,7 @@ function renderActivityForm(data, reading) {
         const result = await window.pywebview.api.activity_pick(data.token);
         if (!result.ok) throw Error(result.error);
         if (result.names) {
+          status.textContent = '';
           files = result.names;
           if (files.length) reading.workSaved = false;
           refreshFiles(result.sizes);
@@ -1477,6 +1515,7 @@ function renderActivityForm(data, reading) {
           if (suggested) control.append(element('small', 'quiz-ai-label', 'Подсказка ИИ'));
         });
       }
+      form.dispatchEvent(new Event('suggestions'));
     };
     const aiButton = addStudyButton(tools, 'Режим ИИ', () => getAnswers(), answers => {
       applyAnswers(answers);
@@ -1530,7 +1569,7 @@ function renderActivityForm(data, reading) {
     button.type = 'submit';
     button.value = String(index);
     if (upload && /^сохранить$/i.test(text)) button.textContent = 'Сохранить в СДО →';
-    button.disabled = needsFile && !files.length;
+    button.disabled = needsFile && !files.length && !(quizUpload && isFinish(button));
     actions.append(button);
   }
   if (upload || essay) controls.append(actions);
@@ -1538,10 +1577,15 @@ function renderActivityForm(data, reading) {
   if ((!quizUpload || data.groups.length > 1) && new URL(reading.url).pathname.startsWith('/mod/quiz/')) prepareQuiz(form, controls);
   form.addEventListener('submit', async event => {
     event.preventDefault();
-    if (needsFile && !files.length) {
+    if (needsFile && !files.length && !(quizUpload && isFinish(event.submitter))) {
       status.textContent = 'Выберите файл для ответа.';
       return;
     }
+    if (quizUpload && !files.length && !data.existingCount &&
+        isFinish(event.submitter) &&
+        !window.confirm('Файл не прикреплён. Перейти к завершению попытки без файла?')) return;
+    if (!quizUpload && !data.confirm && isFinish(event.submitter) &&
+        !window.confirm('Перейти к завершению попытки? Проверьте, на все ли вопросы вы ответили.')) return;
     if (data.confirm && !window.confirm(event.submitter.textContent + '?')) return;
     const index = Number(event.submitter?.value || 0);
     const values = Object.fromEntries(new FormData(form));
@@ -1558,6 +1602,11 @@ function renderActivityForm(data, reading) {
       const wasAttempt = quizSession === reading;
       reading.workSaved = true;
       paintReader(result.data, reading);
+      const entry = progressRows.get(reading.reference?.course?.url);
+      if (entry && !quizSession && !result.data.notice) {
+        entry.dirty = true;
+        pendingProgress.add(entry);
+      }
       if (!isQuiz && data.upload) playInterfaceSound('confirm');
       if (isQuiz && !wasAttempt && quizSession === reading) playInterfaceSound('start');
       if (isQuiz && wasAttempt && !quizSession && !result.data.notice) playInterfaceSound('finish');
@@ -1573,6 +1622,7 @@ function renderActivityForm(data, reading) {
     } finally {
       activityRequests -= 1;
       if (isQuiz) { submittingQuiz = false; syncQuestionAIButtons(); }
+      drainProgress();
     }
   });
   return form;
@@ -1963,34 +2013,115 @@ async function loadHomePlan() {
   }
 }
 
+const progressRows = new Map();
+const progressFreshMs = 90_000;
+let progressDwell;
+let progressRefresh;
+
+function saveProgress(url, data) {
+  progressCache.set(url, {data, time: Date.now()});
+  scheduleHomeCache();
+  const entry = progressRows.get(url);
+  if (entry) paintProgress(entry, data);
+}
+
+function orderedProgress() {
+  return [...progressRows.values()].sort((a, b) => a.done - b.done);
+}
+
+function paintProgress(entry, data) {
+  const {row, status, bar} = entry;
+  const {completed, total} = data;
+  const done = total > 0 && completed >= total;
+  const moved = row.isConnected && entry.done !== done;
+  entry.done = done;
+  if (moved) {
+    // Update DOM order for keyboard navigation as well as visual order.
+    const order = orderedProgress();
+    const next = order[order.indexOf(entry) + 1];
+    $('home-progress').insertBefore(row, next?.row || null);
+  }
+  bar.classList.toggle('hidden', !total);
+  if (!total) {
+    status.textContent = 'Нет отметок СДО';
+    status.removeAttribute('title');
+    return;
+  }
+  status.textContent = (done ? 100 : Math.min(99, Math.round(100 * completed / total))) + '%';
+  status.title = `Выполнено тем с отметками СДО: ${completed} из ${total}`;
+  bar.max = total;
+  bar.value = completed;
+}
+
+function queueProgress() {
+  if (!homeCacheOwner || document.hidden || $('page-home').classList.contains('hidden')) return;
+  const now = Date.now();
+  const waiting = [...progressRows.values()].filter(entry =>
+    !entry.done && now - (progressCache.get(entry.url)?.time || 0) >= progressFreshMs);
+  waiting.sort((a, b) => (progressCache.get(a.url)?.time || 0) - (progressCache.get(b.url)?.time || 0));
+  for (const entry of waiting) pendingProgress.add(entry);
+  drainProgress();
+}
+
 async function drainProgress() {
-  if (progressLoading) return;
+  if (progressLoading || !homeCacheOwner) return;
   progressLoading = true;
   try {
-    while (pendingProgress.size) {
-      const row = pendingProgress.values().next().value;
-      pendingProgress.delete(row);
-      if (row.isConnected && row.visibleProgress && !row.progressStarted) await row.loadProgress();
+    while (pendingProgress.size && !document.hidden && !quizSession && !parkedQuiz && !submittingQuiz &&
+           !$('page-home').classList.contains('hidden')) {
+      const entry = [...pendingProgress].find(item => item.dirty) || pendingProgress.values().next().value;
+      pendingProgress.delete(entry);
+      const {url, status, row} = entry;
+      if (progressRows.get(url) !== entry) continue;
+      const cached = progressCache.get(url);
+      if (!entry.dirty && cached && Date.now() - cached.time < progressFreshMs) continue;
+      if (entry.done && !entry.dirty && !progressVisible(row)) continue;
+      const refresh = entry.dirty;
+      entry.dirty = false;
+      const version = progressVersion;
+      try {
+        const result = await window.pywebview.api.course_progress(url, refresh);
+        if (version !== progressVersion || entry.dirty || progressCache.get(url) !== cached) continue;
+        if (!result.ok) throw Error(result.error);
+        saveProgress(url, result.data);
+      } catch {
+        if (version !== progressVersion || progressCache.get(url) !== cached) continue;
+        if (!cached) status.textContent = 'Прогресс недоступен';
+        else status.title = 'Не удалось обновить. Показан последний загруженный прогресс.';
+      }
     }
   } finally {
     progressLoading = false;
   }
 }
 
-const progressObserver = new IntersectionObserver(entries => {
-  for (const entry of entries) {
-    const row = entry.target;
-    row.visibleProgress = entry.isIntersecting;
-    if (entry.isIntersecting && row.isConnected && !row.progressStarted) pendingProgress.add(row);
-    else pendingProgress.delete(row);
-  }
-  drainProgress();
-}, {root: $('home-progress')});
+function progressVisible(row) {
+  const panel = $('home-progress').getBoundingClientRect();
+  const box = row.getBoundingClientRect();
+  return box.bottom > panel.top && box.top < panel.bottom;
+}
+
+function checkCompletedAfterDwell() {
+  clearTimeout(progressDwell);
+  progressDwell = setTimeout(() => {
+    for (const entry of progressRows.values()) {
+      if (entry.done && progressVisible(entry.row)) pendingProgress.add(entry);
+    }
+    drainProgress();
+  }, 850);
+}
+const progressPanel = $('home-progress');
+progressPanel.addEventListener('scroll', checkCompletedAfterDwell, {passive:true});
+progressPanel.addEventListener('pointerenter', checkCompletedAfterDwell);
+progressPanel.addEventListener('focusin', checkCompletedAfterDwell);
+progressPanel.addEventListener('pointerleave', () => clearTimeout(progressDwell));
+document.addEventListener('visibilitychange', queueProgress);
 
 function renderProgress() {
-  const version = ++progressVersion;
-  progressObserver.disconnect();
+  ++progressVersion;
   pendingProgress.clear();
+  progressRows.clear();
+  clearTimeout(progressDwell);
   const panel = $('home-progress');
   panel.replaceChildren();
   if (!model.courses.length) {
@@ -1998,49 +2129,23 @@ function renderProgress() {
     return;
   }
   for (const course of model.courses) {
+    const url = course.url;
+    if (progressRows.has(url)) continue;
     const row = element('div', 'progress-row');
     const heading = element('div', 'progress-heading');
-    const status = element('small', 'progress-value');
+    const status = element('small', 'progress-value', 'Загружаю…');
+    const bar = element('progress', 'study-progress');
+    bar.setAttribute('aria-label', course.title + ' · выполнено тем с отметками СДО');
+    bar.classList.add('hidden');
     heading.append(internalLink(course.title, () => openCourse(course)), status);
-    row.append(heading);
-    panel.append(row);
-    const paint = ({completed, total}) => {
-      row.querySelector('progress')?.remove();
-      if (!total) {
-        status.textContent = 'Нет отметок СДО';
-        status.removeAttribute('title');
-        return;
-      }
-      status.textContent = Math.round(100 * completed / total) + '%';
-      status.title = `Выполнено тем с отметками СДО: ${completed} из ${total}`;
-      const bar = element('progress', 'study-progress');
-      bar.max = total;
-      bar.value = completed;
-      bar.setAttribute('aria-label', course.title + ' · выполнено тем с отметками СДО');
-      row.append(bar);
-    };
-    const cached = progressCache.get(course.url);
-    if (cached) paint(cached.data);
-    row.loadProgress = async () => {
-      row.progressStarted = true;
-      progressObserver.unobserve(row);
-      if (cached && Date.now() - cached.time < 90_000) return;
-      if (!cached) status.textContent = 'Загружаю…';
-      try {
-        const result = await window.pywebview.api.course_progress(course.url);
-        if (version !== progressVersion) return;
-        if (!result.ok) throw Error(result.error);
-        progressCache.set(course.url, {data: result.data, time: Date.now()});
-        scheduleHomeCache();
-        paint(result.data);
-      } catch {
-        if (version !== progressVersion) return;
-        if (!cached) status.textContent = 'Прогресс недоступен';
-        else status.title = 'Не удалось обновить. Показан последний загруженный прогресс.';
-      }
-    };
-    progressObserver.observe(row);
+    row.append(heading, bar);
+    const entry = {url, row, status, bar, dirty:false, done:false};
+    progressRows.set(url, entry);
+    const cached = progressCache.get(url);
+    if (cached) paintProgress(entry, cached.data);
   }
+  panel.append(...orderedProgress().map(entry => entry.row));
+  queueProgress();
 }
 
 function dayKey(date) {
@@ -2114,14 +2219,30 @@ function renderMiniCalendar() {
   renderMiniEvents();
 }
 
-async function loadMiniDay(date, focus = false) {
+async function loadMiniDay(date, focus = false, direction = 0) {
   const version = ++dayVersion;
   selectedDay = date;
   const key = dayKey(date);
   const cached = dayCache.get(key);
   selectedDayEvents = cached ?? null;
-  renderMiniCalendar();
-  if (focus) $('mini-days').querySelector('[aria-pressed=true]')?.focus();
+  const days = $('mini-days');
+  if (focus) {
+    for (const button of days.querySelectorAll('button')) {
+      button.setAttribute('aria-pressed', String(Number(button.textContent) === date.getDate()));
+    }
+    days.querySelector('[aria-pressed=true]')?.focus({preventScroll: true});
+    if (cached) renderMiniEvents();
+  } else {
+    renderMiniCalendar();
+  }
+  if (direction) {
+    revealContent($('month-label'));
+    // Sweep across weekday columns without moving the date glyphs.
+    Array.from(days.children).forEach((cell, index) => {
+      if (cell.tagName === 'BUTTON') revealContent(cell, (direction > 0 ? index % 7 : 6 - index % 7) * 24);
+    });
+  }
+  if (cached && (focus || direction)) revealContent($('mini-events'));
   if (!cached) empty($('mini-events'), serverLoading);
   try {
     const time = Math.round(date.getTime() / 1000);
@@ -2134,6 +2255,7 @@ async function loadMiniDay(date, focus = false) {
     dayCache.set(key, selectedDayEvents);
     scheduleHomeCache();
     renderMiniEvents();
+    if (!cached && (focus || direction)) revealContent($('mini-events'));
   } catch (error) {
     if (version === dayVersion && !cached) empty($('mini-events'), error.message);
   }
@@ -2161,6 +2283,14 @@ async function selectCourse(course, keepVisible = false) {
   const result = await window.pywebview.api.topics(course.url);
   if (version !== topicVersion) return;
   if (!result.ok) { if (!keepVisible) empty($('assignment-list'), result.error); return; }
+  if (result.data.progress) {
+    const entry = progressRows.get(course.url);
+    if (entry) {
+      entry.dirty = false;
+      pendingProgress.delete(entry);
+    }
+    saveProgress(course.url, result.data.progress);
+  }
   if (!result.data.items.length) { empty($('assignment-list'), 'СДО не вернула темы курса.'); return; }
   const topics = result.data.items.map(item => Object.assign({}, item, {description: materialLabels[item.kind] || ''}));
   const reference = {course, topics};
@@ -2173,6 +2303,7 @@ async function selectCourse(course, keepVisible = false) {
     for (const block of result.data.overview) overview.append(renderSourceNode(block));
     $('assignment-list').prepend(overview);
   }
+  if (!keepVisible) revealContent($('assignment-list'));
 }
 let curriculumLoaded = '';
 let curriculumVersion = 0;
@@ -2231,6 +2362,8 @@ async function signedIn(result) {
   const cache = await window.pywebview.api.load_home_cache?.().catch(() => ({})) || {};
   if (account !== accountVersion) return;
   homeCacheOwner = result.username;
+  clearInterval(progressRefresh);
+  progressRefresh = setInterval(queueProgress, 120_000);
   cachedPrograms = cache.programs || [];
   cachedPanels = cache.panels || {};
   cachedProfile = cache.profile || null;
@@ -2518,7 +2651,7 @@ document.querySelectorAll('[data-section]').forEach(button => {
 for (const [id, direction] of [['month-prev', -1], ['month-next', 1]]) {
   $(id).addEventListener('click', () => {
     visibleMonth = new Date(visibleMonth.getFullYear(), visibleMonth.getMonth() + direction, 1);
-    loadMiniDay(new Date(visibleMonth.getFullYear(), visibleMonth.getMonth(), 1, 12));
+    loadMiniDay(new Date(visibleMonth.getFullYear(), visibleMonth.getMonth(), 1, 12), false, direction);
     $(id).focus();
   });
 }
@@ -2612,7 +2745,9 @@ $('logout').addEventListener('click', async () => {
   document.querySelector('.student-card-dialog[open]')?.close();
   ++progressVersion;
   ++planVersion;
-  progressObserver.disconnect();
+  clearTimeout(progressDwell);
+  clearInterval(progressRefresh);
+  progressRows.clear();
   progressCache.clear();
   homePlanCache.clear();
   sectionCache.clear();
@@ -2782,7 +2917,7 @@ $('theme-options').addEventListener('change', async (event) => {
 window.setWindowMaximized = maximized => {
   const button = $('window-maximize');
   const label = maximized ? 'Восстановить размер' : 'Развернуть';
-  button.textContent = maximized ? '❐' : '□';
+  button.dataset.maximized = String(maximized);
   button.title = label;
   button.setAttribute('aria-label', label);
 };
@@ -2816,6 +2951,7 @@ async function loadConversations() {
   if (version !== conversationListVersion) return;
   if (!result.ok) { empty($('conversation-list'), result.error); return; }
   paintConversations(result.items);
+  revealContent($('conversation-list'));
 }
 
 window.refreshInbox = (owner, kind, data) => {

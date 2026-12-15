@@ -59,12 +59,27 @@ def quiz_history_table(soup):
     return None
 
 
+def quiz_upload_rules(soup):
+    root = soup.select_one("#region-main #intro, #region-main .activity-description") or soup.select_one("#region-main")
+    if not root:
+        return ""
+    return "\n".join(dict.fromkeys(
+        text for p in (root.select("p, li") or [root])
+        if re.search(r"pdf|\.7z|\.zip|формат.{0,18}файл", text := p.get_text(" ", strip=True), re.I)
+    ))
+
+
 def quiz_start_details(soup):
     main = soup.select_one("#region-main")
     details = []
     if not main:
         return details
-    for label in ("Метод оценивания", "Проходная оценка"):
+    intro = main.select_one("#intro, .activity-description")
+    if intro:
+        details.append(project_content(intro, safe_url("/mod/quiz/view.php")))
+    elif rules := quiz_upload_rules(soup):
+        details.append({"tag": "p", "attrs": {}, "children": [rules]})
+    for label in ("Разрешено попыток", "Ограничение по времени", "Метод оценивания", "Проходная оценка"):
         text = main.find(string=re.compile(r"^\s*" + label + r"\s*:"))
         if text is not None:
             field = text.parent.find_parent(["p", "li"]) or text.parent
@@ -231,6 +246,7 @@ class StudentSections:
         self.files = files
         self.home = None
         self._courses = {}
+        self._quiz_rules = {}
         self._curriculum = {}
         self._programs = None
         self.calendar_html = ""
@@ -255,13 +271,15 @@ class StudentSections:
         self.home = None
         self._programs = None
 
-    def validate_activity_attachments(self, token, count=0):
+    def validate_activity_attachments(self, token, count=0, paths=()):
         limit = self.forms.upload_limit(token)
         if limit is not None:
             if limit <= 0:
                 raise SDOError("Все места для вложений заняты")
             if count > limit:
                 raise SDOError(f"Можно выбрать не больше {limit} файлов")
+        if paths:
+            self.forms.validate_files(token, paths)
         return limit
 
     def curriculum(self, program):
@@ -284,16 +302,16 @@ class StudentSections:
             "#region-main .course-content .activityinline .description-inner"
         )
         overview = [project_content(node, url) for node in lead if node.get_text(strip=True)]
-        data = {"items": items, "overview": overview}
+        tracked = [item["completed"] for item in items if item.get("completed") is not None]
+        data = {"items": items, "overview": overview,
+                "progress": {"completed": sum(tracked), "total": len(tracked)}}
         self._courses[url] = (time.monotonic(), data)
         if len(self._courses) > 50:
             del self._courses[next(iter(self._courses))]
         return data
 
-    def course_progress(self, url):
-        items = self._course_data(url)["items"]
-        tracked = [item["completed"] for item in items if item.get("completed") is not None]
-        return {"completed": sum(tracked), "total": len(tracked)}
+    def course_progress(self, url, refresh=False):
+        return self._course_data(url, refresh=refresh)["progress"]
 
     def course(self, url):
         return self._course_data(url, refresh=True)
@@ -348,6 +366,23 @@ class StudentSections:
                     blocks.append({"tag": "a", "attrs": {"href": href}, "children": [label]})
         interactive = module in UPLOAD_MODULES | {"quiz", "askquest", "forum"}
         path = urlparse(url).path
+        if path == "/mod/quiz/view.php":
+            module_id = parse_qs(urlparse(url).query).get("id", [""])[0]
+            if module_id.isdigit():
+                self._quiz_rules[module_id] = quiz_upload_rules(soup)
+        if path == "/mod/quiz/attempt.php" and any(form["upload"] for form in forms):
+            module_id = parse_qs(urlparse(url).query).get("cmid", [""])[0]
+            view = safe_url("/mod/quiz/view.php?id=" + module_id) if module_id.isdigit() else quiz_review_view_url(url, soup)
+            if view:
+                module_id = parse_qs(urlparse(view).query)["id"][0]
+                if module_id not in self._quiz_rules:
+                    try:
+                        self._quiz_rules[module_id] = quiz_upload_rules(BeautifulSoup(self.client._get(view), "html.parser"))
+                    except SDOError:
+                        pass
+                for form in forms:
+                    if form["upload"]:
+                        self.forms.set_upload_rules(form, self._quiz_rules.get(module_id, ""))
         quiz_review = path == "/mod/quiz/review.php"
         review_link = ""
         history = quiz_history_table(soup) if path == "/mod/quiz/view.php" else None

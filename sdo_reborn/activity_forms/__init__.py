@@ -7,6 +7,7 @@ from pathlib import Path
 from urllib.parse import urljoin, urlparse
 from uuid import uuid4
 
+import pypdfium2
 from bs4 import BeautifulSoup
 from requests_toolbelt.multipart.encoder import MultipartEncoder
 
@@ -17,6 +18,28 @@ UPLOAD_MODULES = {"assign", "assignauto", "assignpractice"}
 FORM_TARGETS = {f"/mod/{module}/view.php" for module in UPLOAD_MODULES}
 FORM_TARGETS.update({"/mod/quiz/startattempt.php", "/mod/quiz/processattempt.php"})
 SUPPORTED_QUESTIONS = {"multichoice", "truefalse", "shortanswer", "numerical", "match", "essay", "description"}
+
+
+def upload_extensions(form, upload):
+    descriptions = form.select(".form-filetypes-descriptions")
+    if not descriptions:
+        hint = form.find(string=re.compile(r"Разреш[её]нные типы файлов", re.I))
+        listing = hint.find_next("ul") if hint else None
+        if listing and form in listing.parents:
+            descriptions = listing.select("li")
+    values = {ext.lower() for item in descriptions for ext in
+              re.findall(r"(?<![\w.*])\.[a-zA-Z0-9]+\b", item.get_text(" ", strip=True))}
+    if values:
+        return sorted(values)
+    for source in (upload, upload.get("filepicker"), upload.get("fpoptions")):
+        if not isinstance(source, dict) or not source.get("accepted_types"):
+            continue
+        types = source["accepted_types"]
+        types = types if isinstance(types, list) else [types]
+        if all(re.fullmatch(r"\.[a-zA-Z0-9]+", str(value)) for value in types):
+            return sorted({value.lower() for value in types})
+        return []
+    return []
 
 
 def answer_label(node, form):
@@ -171,13 +194,49 @@ class ActivityForms:
                 listing = upload.get("list")
                 if isinstance(listing, list):
                     selected_files = [str(row.get("filename")) for row in listing if isinstance(row, dict) and row.get("filename") not in {None, "."}]
+            allowed_extensions = upload_extensions(form, upload) if upload else []
+            if upload:
+                upload["_extensions"] = allowed_extensions
             rendered.append({
                 "token": token, "groups": groups, "buttons": [item[0] for item in buttons],
                 "confirm": bool(hidden.get("finishattempt") == "1" or path.endswith("startattempt.php")),
                 "upload": bool(upload), "maxFiles": int(upload.get("maxfiles", 0)) if upload else 0,
+                "allowedExtensions": allowed_extensions,
+                "maxBytes": int(upload.get("maxbytes") or 0) if upload else 0,
                 "existingFiles": selected_files, "existingCount": int(upload.get("filecount", 0)) if upload else 0,
             })
         return rendered
+
+    def set_upload_rules(self, form, rules):
+        upload = self.pending[form["token"]][3]
+        form["uploadRules"] = rules
+        if not form["allowedExtensions"]:
+            formats = re.search(r"в формате\s*:\s*((?:\.[a-z0-9]+[\s/,;]*)+)", rules, re.I)
+            if formats:
+                extensions = re.findall(r"\.[a-z0-9]+", formats[1].lower())
+                form["allowedExtensions"] = upload["_extensions"] = extensions
+        limit = re.search(r"pdf[^.\n]{0,100}?не более\s+(\d+)\s+страниц", rules, re.I)
+        if limit:
+            upload["_pages"] = int(limit[1])
+
+    def validate_files(self, token, paths):
+        self.upload_limit(token)
+        upload = self.pending[token][3]
+        extensions = upload.get("_extensions", [])
+        limit = upload.get("_pages")
+        for path in map(Path, paths):
+            suffix = path.suffix.lower()
+            if extensions and suffix not in extensions:
+                raise SDOError("СДО принимает только " + ", ".join(extensions))
+            if limit and suffix == ".pdf":
+                try:
+                    with pypdfium2.PdfDocument(path) as pdf:
+                        pages = len(pdf)
+                except (OSError, ValueError, pypdfium2.PdfiumError):
+                    raise SDOError("Не удалось проверить страницы PDF. Проверьте файл.") from None
+                if pages > limit:
+                    hint = " Упакуйте PDF в ZIP." if ".zip" in extensions else ""
+                    raise SDOError(f"В PDF {pages} стр., разрешено до {limit}." + hint)
 
     def upload_limit(self, token):
         entry = self.pending.get(token)
@@ -221,6 +280,8 @@ class ActivityForms:
             raise SDOError("СДО отклонила файл. Проверьте формат, лимит и имя файла.")
 
     def submit(self, token, button, values, paths):
+        if paths:
+            self.validate_files(token, paths)
         self._attempts.pop(token, None)
         entry = self.pending.pop(token, None)
         if not entry:

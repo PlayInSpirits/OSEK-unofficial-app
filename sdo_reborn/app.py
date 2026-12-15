@@ -340,8 +340,8 @@ class Bridge:
     def topics(self, course_url: str):
         return self._section_operation("course", self.student_sections.course, course_url, priority=True)
 
-    def course_progress(self, course_url: str):
-        return self._section_operation("course_progress", self.student_sections.course_progress, course_url)
+    def course_progress(self, course_url: str, refresh=False):
+        return self._section_operation("course_progress", self.student_sections.course_progress, course_url, refresh)
 
     def start_program(self, program):
         try:
@@ -516,12 +516,14 @@ class Bridge:
         return self._section_operation("lesson_pdf", page, priority=True)
 
     # Черновик Word: загрузка PDF, запрос Gemini и проверка данных перед записью.
-    def study_assignment_doc(self, course, number, title, source_title, url, instructions, profile=None):
+    def study_assignment_doc(self, course, number, title, source_title, url, instructions, profile=None, output="docx"):
         from .platforms.assignment_doc import document, filename, needs_tables
         from .study_ai import AIError
 
         username = self.client.username
         try:
+            if output not in ("pdf", "docx"):
+                raise AIError("Неизвестный формат черновика.")
             essay = number == "" and url == "" and isinstance(course, str)
             if essay and isinstance(instructions, str):
                 instructions = re.sub(
@@ -589,17 +591,24 @@ class Bridge:
                         break
             if not valid_tasks or (wants_tables and not any(task.get("tables") for task in tasks)):
                 raise AIError("Gemini вернул неполные задания. Попробуйте ещё раз.")
-            draft = document(course, number, title, student["name"], student["group"], student["specialty"], tasks, source_title)
+            from .summary_pdf import assignment_pdf
+            render = assignment_pdf if output == "pdf" else document
+            draft = render(course, number, title, student["name"], student["group"], student["specialty"], tasks, source_title)
+            pages = None
+            if output == "pdf":
+                import pypdfium2
+                with pypdfium2.PdfDocument(draft) as generated:
+                    pages = len(generated)
             suggestion = filename(course, number, **student, assignment=title if essay else "")
             if self.client.username != username:
                 raise AIError("Учётная запись изменилась.")
-            selected = self.window.create_file_dialog(webview.FileDialog.SAVE, save_filename=suggestion,
-                                                       file_types=("Word (*.docx)",))
+            selected = self.window.create_file_dialog(webview.FileDialog.SAVE, save_filename=str(Path(suggestion).with_suffix("." + output)),
+                                                       file_types=("PDF (*.pdf)" if output == "pdf" else "Word (*.docx)",))
             if not selected:
                 return {"ok": True, "saved": False}
             path = Path(selected if isinstance(selected, str) else selected[0])
-            if path.suffix.lower() != ".docx":
-                path = path.with_suffix(".docx")
+            if path.suffix.lower() != "." + output:
+                path = path.with_suffix("." + output)
             path.write_bytes(draft)
             try:
                 if os.name == "nt":
@@ -607,13 +616,13 @@ class Bridge:
                 else:
                     subprocess.Popen(["xdg-open", str(path.resolve())], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except OSError:
-                return {"ok": True, "saved": True, "opened": False}
-            return {"ok": True, "saved": True, "opened": True}
+                return {"ok": True, "saved": True, "pages": pages, "opened": False}
+            return {"ok": True, "saved": True, "pages": pages, "opened": True}
         except (AIError, SDOError) as error:
             return {"ok": False, "error": str(error)}
         except Exception as error:
             logger.exception("study_assignment_failed type=%s", type(error).__name__)
-            return {"ok": False, "error": "Не удалось создать Word. Проверьте соединение и настройки Gemini."}
+            return {"ok": False, "error": "Не удалось создать черновик. Проверьте соединение и настройки Gemini."}
 
     def _assignment_student(self, cache):
         saved = content_cache.read(cache, 4096)
@@ -682,7 +691,7 @@ class Bridge:
             with self._lock.hold():
                 if section is not self.student_sections:
                     raise SDOError("Учётная запись изменилась")
-                section.validate_activity_attachments(token, len(result))
+                section.validate_activity_attachments(token, len(result), result)
                 self._activity_files[token] = result
                 while len(self._activity_files) > 35:
                     del self._activity_files[next(iter(self._activity_files))]

@@ -515,3 +515,89 @@ class AvatarResolutionTests(unittest.TestCase):
         with patch.object(files, "_download", side_effect=[b"bad", Path("web/icon.png").read_bytes()]) as download:
             self.assertTrue(files.image(small).startswith("data:image/png"))
             self.assertEqual([args[0][0] for args in download.call_args_list], [small[:-1]+"1", small])
+
+
+class CourseProgressTests(unittest.TestCase):
+    def test_open_course_supplies_progress_and_explicit_refresh_bypasses_cache(self):
+        client = MagicMock()
+        client._get.return_value = '<div id="region-main"></div>'
+        client.topics.side_effect = [
+            [{"completed": True}, {"completed": False}, {"completed": None}, {}],
+            [{"completed": True}, {"completed": True}],
+        ]
+        sections = StudentSections(client)
+        url = 'https://sdo.i-spo.ru/course/view.php?id=17'
+        self.assertEqual(sections.course(url)["progress"], {"completed": 1, "total": 2})
+        self.assertEqual(sections.course_progress(url), {"completed": 1, "total": 2})
+        client._get.assert_called_once_with(url)
+        self.assertEqual(sections.course_progress(url, True), {"completed": 2, "total": 2})
+        self.assertEqual(client._get.call_count, 2)
+
+
+class QuizUploadRulesTests(unittest.TestCase):
+    def test_rules_follow_attempt_and_limit_only_direct_pdf(self):
+        from reportlab.pdfgen.canvas import Canvas
+        from sdo_reborn.sections import quiz_upload_rules, quiz_start_details
+        soup = BeautifulSoup("""<main id="region-main"><div id="intro">
+        <p>PDF-файл должен содержать не более 10 страниц. Если больше, используйте ZIP.</p>
+        <p>В качестве ответа Вы загружаете файл в формате: .pdf /.7z /.zip</p>
+        </div></main>""", "html.parser")
+        self.assertIn('10 страниц', str(quiz_start_details(soup)))
+        section = StudentSections(MagicMock())
+        section._quiz_rules['5'] = quiz_upload_rules(soup)
+        attempt = BeautifulSoup("""<main id="region-main"><div role="main">
+        <form method="post" action="/mod/quiz/processattempt.php">
+        <input type="hidden" name="sesskey" value="k">
+        <div class="que essay"><div class="qtext">Задание</div>
+        <input type="hidden" name="q12:1_attachments" value="42">
+        <div class="form-filetypes-descriptions">PDF .pdf Архив .zip .7z</div></div>
+        <input type="submit" value="Закончить попытку..."></form></div>
+        <script>M.form_filemanager.init(Y, {"itemid":42,"maxfiles":1});</script></main>""", "html.parser")
+        form, = section._material(BASE + '?attempt=12&cmid=5', attempt)['forms']
+        self.assertIn('10 страниц', form['uploadRules'])
+        self.assertEqual(form['allowedExtensions'], ['.7z', '.pdf', '.zip'])
+        check = lambda path: section.validate_activity_attachments(form['token'], 1, [path])
+        with self.assertRaisesRegex(SDOError, "принимает"):
+            check('draft.docx')
+        check('work.ZIP')
+        with TemporaryDirectory() as folder:
+            for count in (10, 11):
+                path = Path(folder) / f'{count}.pdf'
+                pdf = Canvas(str(path))
+                for _ in range(count):
+                    pdf.showPage()
+                pdf.save()
+                if count == 10:
+                    check(path)
+                else:
+                    with self.assertRaisesRegex(SDOError, 'ZIP'):
+                        check(path)
+
+
+class AssignmentFormatTests(unittest.TestCase):
+    def test_pdf_draft_with_cover_and_table(self):
+        import pypdfium2
+        bridge = SimpleNamespace(client=MagicMock(), _lock=MagicMock(), _study_config=MagicMock(), _study_ai=MagicMock(), window=MagicMock())
+        bridge.client.username = "test"
+        bridge._study_config.return_value = {"key": "fixture"}
+        bridge._study_ai.assignment.return_value = [{
+            "heading": "Ответ", "paragraphs": ["Пример & пояснение"],
+            "tables": [{"headers": ["Название", "Описание"], "rows": [["Пример", "Значение"]]}],
+        }]
+        with TemporaryDirectory() as tmp, patch.object(app.content_cache, "store"), patch.object(app.subprocess, "Popen"):
+            path = Path(tmp) / "draft.pdf"
+            bridge.window.create_file_dialog.return_value = str(path)
+            result = app.Bridge.study_assignment_doc(bridge, "Экология", "", "Задание 1", "Задание 1", "",
+                "Заполните таблицу", {"name":"Тест Пример", "group":"1", "specialty":"Пример"}, "pdf")
+            self.assertTrue(result.get("saved"), result)
+            self.assertTrue(bridge.window.create_file_dialog.call_args.kwargs["save_filename"].endswith(".pdf"))
+            with pypdfium2.PdfDocument(path) as pdf:
+                self.assertEqual(len(pdf), 2)
+                for index, expected in enumerate(("Тест Пример", "Значение")):
+                    page = pdf[index]
+                    text = page.get_textpage()
+                    try:
+                        self.assertIn(expected, text.get_text_bounded())
+                    finally:
+                        text.close()
+                        page.close()

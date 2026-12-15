@@ -133,3 +133,31 @@ class URLAndSessionTests(unittest.TestCase):
         ):
             self.client._authenticated_response('/my/')
         self.assertEqual(request.call_count, 1)
+
+
+class CourseIntervalTests(unittest.TestCase):
+    def test_course_read_counts_wait_time_but_other_requests_keep_pause(self):
+        for method, path, duration, pause in [
+            ('GET', '/course/view.php?id=1', 1.5, 0),
+            ('GET', '/course/view.php?id=1', 0.125, 0.375),
+            ('POST', '/course/view.php?id=1', 1.5, 0.5),
+            ('GET', '/my/', 1.5, 0.5),
+        ]:
+            client = SDOClient()
+            self.addCleanup(client.close)
+            clock = [10.0]
+
+            def request(*args, **kwargs):
+                clock[0] += duration
+                return response()
+
+            with (self.subTest(method=method, path=path, duration=duration),
+                  patch.object(client.session, 'request', side_effect=request),
+                  patch('sdo_reborn.client.time.monotonic', side_effect=lambda: clock[0]),
+                  patch('sdo_reborn.client.time.sleep') as sleep):
+                client._request(method, path)
+                client._request('GET', '/course/view.php?id=2')
+                if pause:
+                    sleep.assert_called_once_with(pause)
+                else:
+                    sleep.assert_not_called()

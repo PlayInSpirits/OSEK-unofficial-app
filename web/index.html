@@ -10,13 +10,61 @@
 </head>
 <body data-theme="graphite">
   <div class="window-controls" aria-label="Управление окном">
-    <button id="window-minimize" type="button" aria-label="Свернуть" title="Свернуть">−</button>
-    <button id="window-maximize" type="button" aria-label="Развернуть" title="Развернуть">□</button>
-    <button id="window-close" type="button" aria-label="Закрыть" title="Закрыть">×</button>
+    <button id="window-minimize" type="button" aria-label="Свернуть" title="Свернуть"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><path d="M3.5 11.5h9"/></svg></button>
+    <button id="window-maximize" type="button" aria-label="Развернуть" title="Развернуть"><svg class="window-icon-maximize" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><rect x="3.5" y="3.5" width="9" height="9"/></svg><svg class="window-icon-restore" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><path d="M5.5 5.5V3.5h7v7h-2M3.5 5.5h7v7h-7z"/></svg></button>
+    <button id="window-close" type="button" aria-label="Закрыть" title="Закрыть"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><path d="m4.5 4.5 7 7m0-7-7 7"/></svg></button>
   </div>
   <div id="login" class="login-screen"><div class="login-drag pywebview-drag-region" aria-hidden="true"></div>
+    <svg class="login-art" viewBox="0 0 1440 860" preserveAspectRatio="none" aria-hidden="true" focusable="false">
+      <defs>
+        <linearGradient id="leaf-ink" x1="0" x2="1" y1="0" y2=".7">
+          <stop stop-color="currentColor" stop-opacity=".16"/>
+          <stop offset=".55" stop-color="currentColor" stop-opacity=".025"/>
+          <stop offset="1" stop-color="currentColor" stop-opacity=".08"/>
+        </linearGradient>
+        <path id="folio" d="M720 790C550 609 280 690 16 545Q98 407 68 257C321 377 486 304 720 790Z"/>
+        <path id="page-edge" d="M68 257C321 377 486 304 720 790"/>
+        <g id="leaves" fill="url(#leaf-ink)" stroke="currentColor" stroke-width="1">
+          <use href="#folio" transform="rotate(-13 720 790)" opacity=".34"/>
+          <use href="#folio" transform="rotate(-10 720 790)" opacity=".48"/>
+          <use href="#folio" transform="rotate(-7 720 790)" opacity=".52"/>
+          <use href="#folio" transform="rotate(-4 720 790)" opacity=".64"/>
+          <use href="#folio" opacity=".8"/>
+          <use href="#page-edge" y="12" fill="none" opacity=".38"/>
+        </g>
+        <path id="spark" d="M0 -12Q1 -1 9 0Q1 1 0 12Q-1 1 -9 0Q-1 -1 0 -12" fill="currentColor"/>
+        <path id="orbit" d="M-50 330Q218 109 582 110T1500 356"/>
+      </defs>
+      <g fill="none" stroke="currentColor" stroke-width="1">
+        <use href="#orbit" opacity=".18"/>
+        <use href="#orbit" transform="translate(1440 -45) scale(-1 1)" opacity=".12" stroke-dasharray="2 8"/>
+        <circle cx="720" cy="680" r="586" opacity=".09"/>
+        <circle cx="720" cy="680" r="578" opacity=".12" stroke-dasharray="1 9"/>
+        <use href="#orbit" class="light-trail" stroke-linecap="round" stroke-width="4" stroke-dasharray="1 510"/>
+      </g>
+      <g class="page-fan">
+        <use href="#leaves"/>
+        <use class="turn-leaf" href="#folio" fill="url(#leaf-ink)" stroke="currentColor" opacity=".65"/>
+        <use class="light-trail" href="#page-edge" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="3" stroke-dasharray="2 300"/>
+      </g>
+      <g transform="translate(1440 0) scale(-1 1)">
+        <g class="page-fan opposite">
+          <use href="#leaves"/>
+          <use class="turn-leaf" href="#folio" fill="url(#leaf-ink)" stroke="currentColor" opacity=".65"/>
+          <use class="light-trail" href="#page-edge" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="3" stroke-dasharray="2 300"/>
+        </g>
+      </g>
+      <g class="starlight">
+        <use href="#spark" x="166" y="194"/><use href="#spark" x="1148" y="268"/>
+        <use href="#spark" x="1310" y="112"/><use href="#spark" x="414" y="690"/>
+      </g>
+      <g class="starlight faint">
+        <use href="#spark" x="344" y="97"/><use href="#spark" x="268" y="343"/>
+        <use href="#spark" x="1018" y="162"/><use href="#spark" x="1259" y="651"/>
+      </g>
+    </svg>
     <div class="login-card">
-      <img class="app-icon" src="icon.png" alt="ОСЭК">
+      <img class="app-icon" src="icon-64.png" srcset="icon-40.png 40w, icon-50.png 50w, icon-60.png 60w, icon-64.png 64w, icon-80.png 80w, icon-96.png 96w, icon-120.png 120w, icon-128.png 128w, icon-192.png 192w" sizes="(max-height: 800px) 40px, 64px" alt="ОСЭК">
       <p class="eyebrow">Колледж · ОСЭК</p>
       <h1>Ваши знания в одном месте.</h1>
       <p class="muted">Пароль хранится локально на вашем компьютере в системном хранилище учётных данных.</p>
@@ -33,7 +81,7 @@
 
   <div id="app" class="app hidden">
     <header class="app-header">
-      <div class="app-brand pywebview-drag-region"><img class="brand-icon" src="icon.png" alt="">ОСЭК</div>
+      <div class="app-brand pywebview-drag-region"><img class="brand-icon" src="icon-32.png" srcset="icon-32.png 1x, icon-40.png 1.25x, icon-48.png 1.5x, icon-64.png 2x, icon-96.png 3x" alt="">ОСЭК</div>
       <nav class="app-nav" aria-label="Разделы">
         <button class="nav home-shortcut active" type="button" data-page="home">
           <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m2 11 10-8 10 8M5 10v11h5v-6h4v6h5V10"/></svg>

@@ -118,3 +118,17 @@ class PackagingAssetsTests(unittest.TestCase):
                 entry = types.FunctionType(main_code, {'sys': sys, 'Path': Path})
                 with self.assertRaisesRegex(RuntimeError, 'web/index.html'):
                     entry()
+
+
+class WebIconTests(unittest.TestCase):
+    def test_logo_sources_match_physical_sizes(self):
+        from bs4 import BeautifulSoup
+        web = ROOT / 'web'
+        page = BeautifulSoup((web / 'index.html').read_text(encoding='utf-8'), 'html.parser')
+        for selector, size in [('.app-icon', 64), ('.brand-icon', 32)]:
+            image = page.select_one(selector)
+            for source in image['srcset'].split(','):
+                name, descriptor = source.split()
+                pixels = float(descriptor[:-1]) * (size if descriptor.endswith('x') else 1)
+                with Image.open(web / name) as icon:
+                    self.assertEqual(icon.size, (pixels, pixels))
