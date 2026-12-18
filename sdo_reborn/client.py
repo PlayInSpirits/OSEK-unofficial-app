@@ -474,11 +474,13 @@ class SDOClient:
                 info = link.find_parent(class_="activity")
                 status = info.select_one(".automatic-completion-conditions") if info else None
                 completion = status.get_text(" ", strip=True) if status else ""
-                indicators = re.findall(r"(?:^|\s)(Выполнено|Сделать|Done|To do)\s*:", completion, re.IGNORECASE)
+                indicators = re.findall(r"(?:^|\s)(Не удалось выполнить|Выполнено|Надо сделать|Сделать|Done|To do|Failed)\s*:", completion, re.IGNORECASE)
                 completed = None if not indicators else all(
                     indicator.casefold() in {"выполнено", "done"} for indicator in indicators
                 )
+                grade = info.select_one(".activity-grade, [data-region='activity-grade']") if info else None
                 result.append({
+                    **({"grade": grade.get_text(" ", strip=True)} if grade else {}),
                     "title": title, "url": url, "kind": urlparse(url).path.split("/")[2],
                     "completion": completion, "completed": completed,
                 })

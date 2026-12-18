@@ -99,7 +99,7 @@ class Bridge:
     PUBLIC_METHODS = (
         "quiz_pages", "study_ai", "study_pdf_topics", "study_assignment_doc", "lesson_pdf_page", "study_summary_page", "save_study_summary_pdf",
         "study_ai_settings", "save_study_ai_settings", "manage_study_ai_keys",
-        "bootstrap", "resume", "login", "refresh", "dashboard_panel", "load_home_cache", "save_home_cache", "topics", "curriculum", "start_program", "sign_student_card",
+        "bootstrap", "resume", "login", "refresh", "dashboard_panel", "load_home_cache", "save_home_cache", "topics", "course_filter", "curriculum", "start_program", "sign_student_card",
         "programs", "student_section", "course_image", "pdf_page", "log_event",
         "get_log_path", "conversations", "conversation_messages", "send_message",
         "search_people", "send_to_user", "mark_conversation_read", "mark_notification_read",
@@ -336,6 +336,23 @@ class Bridge:
     def dashboard_panel(self, panel):
         with self._lock.hold():
             return self._section_operation("dashboard_panel", self.client.dashboard_panel, panel)
+
+    def course_filter(self, course_id, enabled=None):
+        with self._home_cache_lock:
+            username = self.client.username
+            if not username or not str(course_id).isdecimal():
+                return None
+            key = hashlib.sha256(f"{username}\0{course_id}".encode()).hexdigest()
+            path = LOG_DIR / "course-filters" / key
+            try:
+                if enabled is True:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.touch()
+                elif enabled is False:
+                    path.unlink(missing_ok=True)
+                return path.is_file()
+            except OSError:
+                return None
 
     def topics(self, course_url: str):
         return self._section_operation("course", self.student_sections.course, course_url, priority=True)

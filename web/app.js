@@ -461,7 +461,7 @@ function appendBlocks(target, blocks, follow = openMaterial) {
     panel.append(renderSourceNode(block, follow));
     for (const table of panel.querySelectorAll('table')) {
       const row = [...table.rows].find(r => r.cells.length >= 2 &&
-        [...r.cells].some(c => /^баллы$/i.test(c.textContent.trim())));
+        [...r.cells].slice(1).some(c => /^баллы$/i.test(c.textContent.trim())));
       if (!row) continue;
       table.classList.add('grading-table');
       if (/^баллы$/i.test(row.cells[row.cells.length - 1].textContent.trim())) table.classList.add('score-last');
@@ -898,6 +898,7 @@ function paintReader(data, reading) {
     }
     if (['/mod/quiz/view.php', '/mod/quiz/review.php', '/mod/quiz/summary.php'].includes(path)) {
       decorateQuizResults(content);
+      colorQuizGrades(content, reading.url);
     }
     if (typeof data.subscription === 'boolean') {
       const panel = element('div', 'panel resource-block');
@@ -1794,7 +1795,7 @@ function renderItems(parent, items, kind, follow = (url, title) => openMaterial(
       continue;
     }
     const row = element('div', item.locked ? 'item item-locked' : 'item');
-    row.append(element('div', 'item-icon', item.locked ? '🔒' : kind === 'event' ? '◷' : kind === 'deadline' ? '✓' : '✦'));
+    row.append(kind === 'course' ? courseIcon(item) : element('div', 'item-icon', item.locked ? '🔒' : kind === 'event' ? '◷' : kind === 'deadline' ? '✓' : '✦'));
     const body = element('div', 'item-body');
     if (kind === 'event' && item.id) {
       body.append(internalLink(item.title, () => openReader('event', item.title, String(item.id))));
@@ -1817,7 +1818,10 @@ function renderItems(parent, items, kind, follow = (url, title) => openMaterial(
         : conditions.join('; ').replace(/^Недоступно[^:]*:\s*/i, '');
       body.append(element('small', 'locked-note', reason ? 'Недоступно. ' + reason : 'Недоступно'));
     }
-    if (item.completion) body.append(element('small', 'completion-note', item.completion));
+    if (kind === 'course') {
+      if ((item.state.tracked && !item.state.done) || item.locked) row.dataset.pending = '';
+      if (!item.locked) addCourseState(body, item.state);
+    } else if (item.completion) body.append(element('small', 'completion-note', item.completion));
     row.append(body);
     parent.append(row);
   }
@@ -2280,7 +2284,10 @@ async function selectCourse(course, keepVisible = false) {
   logAction('course', course.id);
   $('course-heading').textContent = course.title;
   if (!keepVisible) empty($('assignment-list'), 'Загружаю темы…');
-  const result = await window.pywebview.api.topics(course.url);
+  const id = new URL(course.url).searchParams.get('id') || course.id;
+  const [result, onlyPending] = await Promise.all([
+    window.pywebview.api.topics(course.url), window.pywebview.api.course_filter(id),
+  ]);
   if (version !== topicVersion) return;
   if (!result.ok) { if (!keepVisible) empty($('assignment-list'), result.error); return; }
   if (result.data.progress) {
@@ -2294,9 +2301,9 @@ async function selectCourse(course, keepVisible = false) {
   if (!result.data.items.length) { empty($('assignment-list'), 'СДО не вернула темы курса.'); return; }
   const topics = result.data.items.map(item => Object.assign({}, item, {description: materialLabels[item.kind] || ''}));
   const reference = {course, topics};
-  renderItems($('assignment-list'), topics, 'deadline', (url, title, item) => {
+  renderCourse(topics, id, onlyPending, (url, title, item) => {
     openMaterial(url, title, isCourseActivity(item) ? reference : null);
-  });
+  }, keepVisible);
   if (result.data.overview.length) {
     const overview = element('section', 'course-overview');
     overview.append(element('h3', '', 'О дисциплине'));
@@ -2361,6 +2368,7 @@ async function signedIn(result) {
   document.querySelector('.student-card-dialog[open]')?.close();
   const cache = await window.pywebview.api.load_home_cache?.().catch(() => ({})) || {};
   if (account !== accountVersion) return;
+  courseGrades.clear();
   homeCacheOwner = result.username;
   clearInterval(progressRefresh);
   progressRefresh = setInterval(queueProgress, 120_000);
@@ -2685,7 +2693,7 @@ $('reader-back').addEventListener('click', () => {
     renderReader();
   } else {
     showPage(reading.returnPage);
-    if (reading.returnPage === 'course' && displayedCourse && $('assignment-list').querySelector('.item-locked')) {
+    if (reading.returnPage === 'course' && displayedCourse) {
       selectCourse(displayedCourse, true);
     }
     if (reading.returnPage === 'resources') {

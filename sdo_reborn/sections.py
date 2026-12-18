@@ -87,6 +87,14 @@ def quiz_start_details(soup):
     return details
 
 
+def quiz_verdict(soup):
+    for line in soup.select("#region-main .quizgrade, #region-main .feedback, #region-main p, #region-main td"):
+        status = line.get_text(" ", strip=True)
+        if re.fullmatch(r"(?:Тест:?\s*)?(?:не ?зач[её]т|зач[её]т|зачт[её]но|не зачт[её]но|сдан|не сдан)[.!]?", status, re.IGNORECASE):
+            return [{"tag": "p", "attrs": {}, "children": [status]}]
+    return []
+
+
 def quiz_result_details(soup, history):
     text = soup.select_one("#region-main").get_text(" ", strip=True)
     rows = history.select("tr")
@@ -96,24 +104,31 @@ def quiz_result_details(soup, history):
     threshold = re.search(r"Проходная оценка\s*:\s*" + ratio, text, re.IGNORECASE)
     grade = re.search(r"(?:Высшая оценка|Итоговая оценка|Ваша оценка)\s*:\s*" + ratio, text, re.IGNORECASE)
     value = lambda raw: Decimal(raw.replace(",", "."))
+    title = "Полученная оценка"
     if grade:
         earned, maximum = map(value, grade.groups())
     else:
-        column = next((i for i, label in enumerate(headers) if re.match(r"Оценка\s*(?:/|из)", label, re.IGNORECASE)), None)
-        maximum_match = re.search(number, headers[column]) if column is not None else None
         marks = []
-        if maximum_match:
+        for label in ("оценка", "баллы"):
+            column = next((i for i, header in enumerate(headers) if re.match(label + r"\s*(?:/|из)", header)), None)
+            maximum_match = re.search(number, headers[column]) if column is not None else None
+            if not maximum_match:
+                continue
             for row in rows[1:]:
                 cells = row.find_all(["td", "th"], recursive=False)
                 if len(cells) > column:
                     mark = re.fullmatch(number, cells[column].get_text(strip=True))
                     if mark:
                         marks.append(value(mark[1]))
+            if marks:
+                if label == "баллы":
+                    title = "Баллы"
+                break
         if not marks or (len(marks) != 1 and not re.search(r"Метод оценивания\s*:\s*Высшая оценка", text, re.IGNORECASE)):
-            return []
+            return quiz_verdict(soup)
         earned, maximum = max(marks), value(maximum_match[1])
     fmt = lambda n: f"{n:.2f}".replace(".", ",")
-    facts = [f"Полученная оценка: {fmt(earned)} из {fmt(maximum)}"]
+    facts = [f"{title}: {fmt(earned)} из {fmt(maximum)}"]
     if threshold and maximum > 0:
         required, scale = map(value, threshold.groups())
         if scale > 0:
@@ -129,7 +144,8 @@ def quiz_result_details(soup, history):
                         completed += 1
                 if completed:
                     facts.append(f"Попыток: {completed}" + (f" из {limit[1]}" if limit else " · лимит не указан"))
-    return [{"tag": "p", "attrs": {}, "children": [fact]} for fact in facts]
+    details = [{"tag": "p", "attrs": {}, "children": [fact]} for fact in facts]
+    return details if len(facts) > 1 else details + quiz_verdict(soup)
 
 
 def quiz_review_view_url(url, soup):
@@ -351,7 +367,13 @@ class StudentSections:
         module = urlparse(url).path.split("/")[2]
         forms = self.forms.describe(soup, url, project_content)
         blocks = self._material_blocks(soup, url, allow_empty=bool(forms))
+        submission_visible = False
         if module in UPLOAD_MODULES:
+            submission_visible = bool(soup.select_one("#region-main .submissionstatussubmitted")) or any(
+                re.search(r"ответ на задание|ответ в виде файла|file submissions?", row.get_text(" ", strip=True), re.IGNORECASE)
+                and row.select_one("a[href]")
+                for row in soup.select("#region-main tr")
+            )
             for form in soup.select("#region-main form[method='get'][action]"):
                 action = urlparse(urljoin(url, form["action"]))
                 if action.path != f"/mod/{module}/view.php":
@@ -361,6 +383,7 @@ class StudentSections:
                     continue
                 button = form.select_one("button, input[type='submit']")
                 if button:
+                    submission_visible = True
                     label = button.get_text(" ", strip=True) or button.get("value", "Редактировать ответ")
                     href = safe_url(urlunparse(action._replace(query=urlencode(fields))))
                     blocks.append({"tag": "a", "attrs": {"href": href}, "children": [label]})
@@ -411,7 +434,7 @@ class StudentSections:
             "blocks": blocks, "forms": forms, "url": url,
             "quizReviewUrl": review_link,
             "quizRetry": history is not None,
-            "notice": "СДО не предоставила поддерживаемую форму для этого экрана." if interactive and not forms and not quiz_review and history is None else "",
+            "notice": "СДО не предоставила поддерживаемую форму для этого экрана." if interactive and not submission_visible and not forms and not quiz_review and history is None else "",
         }
 
     def quiz_pages(self, token):
