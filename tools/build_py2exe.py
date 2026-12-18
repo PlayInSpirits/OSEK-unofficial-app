@@ -1,3 +1,4 @@
+import re
 import subprocess
 import sys
 from importlib.util import find_spec
@@ -9,9 +10,14 @@ from py2exe import freeze
 
 
 def main():
-    if len(sys.argv) != 3:
-        raise SystemExit("Usage: build_py2exe.py BUNDLE WEBVIEW2_FIXED_X64_DIRECTORY")
+    if len(sys.argv) not in (3, 4):
+        raise SystemExit("Usage: build_py2exe.py BUNDLE WEBVIEW2_FIXED_X64_DIRECTORY [VERSION]")
+    version = sys.argv[3] if len(sys.argv) == 4 else None
+    if version is not None and not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version):
+        raise SystemExit("Expected a release version like 1.51")
     sys.path.insert(0, str(Path.cwd()))
+    from tools.py2exe_entry import RUNTIME_FILES
+
     bundle = Path(sys.argv[1]).resolve()
     bundle.mkdir(parents=True, exist_ok=True)
     internal = bundle / "_internal"
@@ -44,6 +50,16 @@ def main():
     for package, folder in (("webview", "lib"), ("webview", "js"), ("pythonnet", "runtime"), ("clr_loader", "ffi/dlls")):
         source = Path(find_spec(package).origin).parent / folder
         copytree(source, packages / package / folder, dirs_exist_ok=True)
+    # WinForms resolves the native loader by basename. Do not rely on PATH
+    # (pywebview adds runtime folders for several CPU architectures).
+    copy2(packages / "webview/lib/runtimes/win-x64/native/WebView2Loader.dll", internal)
+    # Ship the Python.NET and WebView2 bridge as part of the application.
+    # The bootstrap installs the matching set locally on first use.
+    with ZipFile(internal / "library.zip", "a") as archive:
+        for relative in RUNTIME_FILES:
+            archive.write(internal / relative, "osek-runtime/" + relative)
+    for relative in RUNTIME_FILES:
+        (internal / relative).unlink()
     pdfium = Path(find_spec("pypdfium2_raw").origin).parent
     for filename in ("pdfium.dll", "version.json"):
         copy2(pdfium / filename, packages / "pypdfium2_raw" / filename)
@@ -51,6 +67,8 @@ def main():
     copy2(find_spec("clr").origin, packages / "clr.py")
     copytree("web", internal / "web", dirs_exist_ok=True,
              ignore=ignore_patterns("__pycache__", "*.pyc", "*.pyo", "*.map", "*.tmp", "*.bak", "*~", ".DS_Store"))
+    if version:
+        (internal / "web/version.txt").write_text(version + ".0\n", encoding="ascii")
     native = Path("rust/target/release/osek-linux-core.exe")
     if not native.is_file():
         native = Path("rust/target/x86_64-pc-windows-gnu/release/osek-linux-core.exe")

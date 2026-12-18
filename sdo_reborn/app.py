@@ -21,7 +21,7 @@ from keyring.errors import PasswordDeleteError
 from PIL import Image
 
 from .client import SDOClient, SDOError
-from .diagnostic_log import LOG_DIR, LOG_FILE, setup_logging
+from .diagnostic_log import LOG_DIR, log_path, setup_logging
 from .document_check import DocumentError, read_document
 from .document_web import GROUPS, check_online, open_check_link
 from .documents import StudentFiles
@@ -39,6 +39,18 @@ from .updates import (
 )
 
 logger = logging.getLogger("osek")
+UI_EVENTS = {
+    "startup": {"bridge_ready", "settings_ready", "bootstrap_ready", "frame_ready"},
+    "ui_error": {"release_status_failed", "login_failed", "promise_rejected"},
+    "message_send": {"success", "failed"},
+    "tab": {"home", "curriculum", "schedule", "grades", "courses", "document-check", "library", "news",
+            "official", "documents", "contacts", "messages", "notifications", "profile", "settings",
+            "material", "teacher", "webinars", "calendar_day", "recording", "event"},
+    "button": {"window-minimize", "window-maximize", "window-close", "month-prev", "month-next", "course-back",
+               "reader-back", "reader-quiz-results", "course-reference-back", "back-to-conversations",
+               "document-pick", "document-run", "ai-clear", "ai-clear-all", "check-for-update",
+               "install-update", "logout", "return-to-quiz", "update-continue"},
+}
 SERVICE = "SDO-Reborn"
 if os.name == "nt":
     from keyring.backends.Windows import WinVaultKeyring as CredentialKeyring
@@ -129,6 +141,7 @@ class Bridge:
         self._quitting = False
         self._maximized = False
         self._stop = threading.Event()
+        self._frame_ready = threading.Event()
         self._installed_version = resource_path("web/version.txt").read_text(encoding="ascii").strip()
         self._release_status = {"ok": False}
         self._release_check_lock = threading.Lock()
@@ -138,6 +151,8 @@ class Bridge:
 
     def bind_window(self, window):
         self.window = window
+        window.events.shown += lambda: logger.info("window_shown")
+        window.events.loaded += lambda: logger.info("window_loaded")
         window.events.loaded += confirm_update_started
         window.events.closing += self._closing
         window.events.maximized += self._window_maximized
@@ -248,10 +263,13 @@ class Bridge:
             if background and self._release_status.get("ready"):
                 return self.check_for_update()
             self._release_status = {"working": True}
+            logger.info("update_check_start background=%d", bool(background))
             result = check_release(self._installed_version)
             if result.get("version"):
                 self._release_status = {"working": True, "version": result["version"]}
+                logger.info("update_download_start")
                 result = download_release(result)
+            logger.info("update_check_done ready=%d error=%d", bool(result.get("ready")), bool(result.get("error")))
             self._release_status = result
             return self.check_for_update()
         finally:
@@ -262,7 +280,9 @@ class Bridge:
             release = self._release_status
             if not release.get("ready"):
                 return {"ok": False, "error": "Сначала скачайте обновление."}
+            logger.info("update_install_start")
             result = install_release(release)
+            logger.info("update_install_requested ok=%d", bool(result.get("ok")))
             if result["ok"]:
                 self._release_status = {"working": True}
                 self._quit()
@@ -782,25 +802,43 @@ class Bridge:
         logger.info("section_start section=%s", name)
         try:
             with self._lock.hold(priority):
+                waited = time.monotonic() - started
+                if waited >= .25:
+                    logger.info("section_wait section=%s ms=%d", name, waited * 1000)
                 if not self.client.username:
                     raise SDOError("Сначала войдите в СДО")
                 data = operation(*arguments)
             logger.info("section_loaded section=%s ms=%d", name, (time.monotonic() - started) * 1000)
             return {"ok": True, "data": data}
         except SDOError as error:
-            logger.warning("section_failed section=%s type=SDOError", name)
+            logger.warning("section_failed section=%s ms=%d", name, (time.monotonic() - started) * 1000, exc_info=True)
             return {"ok": False, "error": str(error)}
         except Exception as error:
             logger.exception("section_failed section=%s type=%s", name, type(error).__name__)
             return {"ok": False, "error": "Не удалось прочитать ответ СДО"}
 
     def log_event(self, kind: str, detail: str = ""):
-        if kind in {"tab", "course", "notification", "message_open", "message_send", "ui_error", "button"}:
-            logger.info("ui_%s detail=%s", kind, str(detail).replace("\n", " ")[:80])
+        # Never pass free-form JS errors, course IDs or conversation IDs to the log.
+        if not isinstance(kind, str) or not isinstance(detail, str):
+            return {"ok": False}
+        if kind == "startup" and detail == "frame_ready":
+            self._frame_ready.set()
+        if kind in {"course", "message_open", "notification"}:
+            logger.info("ui_%s", kind)
+        elif kind == "ui_error" and re.fullmatch(r"script:[0-9]{1,6}:[0-9]{1,6}", detail):
+            logger.error("ui_script_error location=%s", detail)
+        elif kind in UI_EVENTS:
+            level = logging.ERROR if kind == "ui_error" else logging.INFO
+            logger.log(level, "ui_%s detail=%s", kind, detail if detail in UI_EVENTS[kind] else "unknown")
         return {"ok": True}
 
     def get_log_path(self):
-        return str(LOG_FILE)
+        return str(log_path() or "Нет доступа к папке журнала")
+
+    def _watch_startup(self):
+        if not self._frame_ready.wait(30) and not self._stop.is_set():
+            logger.warning("ui_frame_timeout seconds=30 shown=%d loaded=%d",
+                           self.window.events.shown.is_set(), self.window.events.loaded.is_set())
 
     def conversations(self):
         try:
@@ -838,7 +876,7 @@ class Bridge:
         try:
             with self._lock.hold():
                 self.client.send_message(conversation_id, text)
-            logger.info("message_sent conversation=%d", int(conversation_id))
+            logger.info("message_sent")
             return {"ok": True}
         except Exception as error:
             logger.exception("message_send_failed type=%s", type(error).__name__)
@@ -1064,12 +1102,15 @@ class Bridge:
 
 
 def main():
-    configure_media()
     setup_logging()
+    logger.info("app_start")
+    configure_media()
     if os.name == "nt":
         from .platforms.windows_window import require_webview2
 
+        logger.info("winforms_import_start")
         require_webview2()
+        logger.info("winforms_ready renderer=edgechromium")
     if sys.platform == "linux" and getattr(sys, "frozen", False):
         from .platforms.desktop import register_launcher
 
@@ -1087,7 +1128,9 @@ def main():
     webview.settings["DRAG_REGION_DIRECT_TARGET_ONLY"] = True
     if os.name != "nt":
         webview.settings["DRAG_REGION_SELECTOR"] = ".native-drag-only"
+    logger.info("bridge_create")
     bridge = Bridge()
+    logger.info("window_create")
     window = webview.create_window(
         "OSEK" if os.name == "nt" else "OSEK Linux", str(resource_path("web/index.html")), js_api=bridge,
         width=1180, height=840 if os.name == "nt" else 780, min_size=(850, 600), background_color="#091632",
@@ -1139,6 +1182,7 @@ def main():
 
         window.evaluate_js = send_gtk_js
     bridge.bind_window(window)
+    logger.info("window_bound")
 
     def startup():
         if os.name == "nt":
@@ -1153,6 +1197,8 @@ def main():
         threading.Thread(target=bridge._release_background, daemon=True).start()
         threading.Thread(target=bridge._background, daemon=True).start()
 
+    threading.Thread(target=bridge._watch_startup, daemon=True).start()
+    logger.info("webview_start")
     webview.start(
         startup,
         icon=None if os.name == "nt" else str(resource_path("assets/icon.png")),
@@ -1160,6 +1206,7 @@ def main():
         private_mode=False,
         storage_path=str(Path(os.environ.get("APPDATA", Path.home())) / "SDO-Reborn"),
     )
+    logger.info("webview_stopped")
 
 
 if __name__ == "__main__":

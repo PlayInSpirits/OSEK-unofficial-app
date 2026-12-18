@@ -91,7 +91,10 @@ class SDOClient:
 
     def _request(self, method: str, path: str, *, data=None, json=None, stream=False, headers=None) -> requests.Response:
         url = safe_url(path)
-        for _ in range(6):
+        for hop in range(6):
+            area = next((name for name in ("login", "course", "mod/quiz", "mod/assign", "mod/gbooks",
+                                            "pluginfile.php", "repository", "calendar", "message", "lib/ajax")
+                         if urlparse(url).path.startswith("/" + name)), "other")
             elapsed = time.monotonic() - self._last_request
             if elapsed < 0.5:
                 time.sleep(0.5 - elapsed)
@@ -102,11 +105,12 @@ class SDOClient:
                     stream=stream, headers=headers,
                 )
             except requests.RequestException as error:
-                logger.warning("sdo_request_failed method=%s type=%s", method, type(error).__name__)
+                logger.warning("sdo_request_failed method=%s area=%s hop=%d ms=%d type=%s",
+                               method, area, hop, (time.monotonic() - started) * 1000, type(error).__name__)
                 raise SDOError("Не удалось связаться с СДО") from None
             logger.info(
-                "sdo_response method=%s status=%d ms=%d",
-                method, response.status_code, (time.monotonic() - started) * 1000,
+                "sdo_response method=%s area=%s hop=%d status=%d ms=%d",
+                method, area, hop, response.status_code, (time.monotonic() - started) * 1000,
             )
             if (method.upper() == "GET" and urlparse(url).path == "/course/view.php"
                     and not stream and response.status_code == 200 and not response.is_redirect):

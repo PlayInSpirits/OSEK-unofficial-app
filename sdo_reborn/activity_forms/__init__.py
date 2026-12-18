@@ -12,6 +12,7 @@ from bs4 import BeautifulSoup
 from requests_toolbelt.multipart.encoder import MultipartEncoder
 
 from ..client import SDOError, safe_url
+from ..diagnostic_log import logger
 from .quiz_pages import ATTEMPT, page_info
 
 UPLOAD_MODULES = {"assign", "assignauto", "assignpractice"}
@@ -280,6 +281,7 @@ class ActivityForms:
             raise SDOError("СДО отклонила файл. Проверьте формат, лимит и имя файла.")
 
     def submit(self, token, button, values, paths):
+        logger.info("activity_submit_start attachments=%d", len(paths or ()))
         if paths:
             self.validate_files(token, paths)
         self._attempts.pop(token, None)
@@ -302,6 +304,7 @@ class ActivityForms:
                 raise SDOError("Слишком много файлов для этой формы")
             for path in paths:
                 self._upload(Path(path), upload, hidden["sesskey"])
+                logger.info("attachment_upload_ack")
         _, name, value = buttons[button]
         if name:
             fields[name] = value
@@ -313,6 +316,7 @@ class ActivityForms:
         if not self.client._logged_in(response.text):
             raise SDOError("СДО не подтвердила действие. Проверьте состояние задания перед повтором.")
         if upload and paths:
+            logger.info("attachment_check_start")
             verified = self.client._get(url)
             checked = BeautifulSoup(verified, "html.parser")
             evidence = checked.select_one("#region-main")
@@ -322,5 +326,7 @@ class ActivityForms:
                     state = json.JSONDecoder().raw_decode(script.get_text()[match.start(1):])[0]
                     text.append(json.dumps(state.get("list", []), ensure_ascii=False))
             if not all(any(Path(path).name in signal for signal in text) for path in paths):
+                logger.warning("attachment_not_confirmed")
                 raise SDOError("СДО приняла запрос, но не показала сохранённые файлы. Проверьте состояние задания перед повтором.")
+        logger.info("activity_submit_ok attachments=%d", len(paths or ()))
         return response.url, soup

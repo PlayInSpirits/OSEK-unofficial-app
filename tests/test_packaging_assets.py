@@ -11,6 +11,7 @@ from zipfile import ZipFile
 from PIL import Image
 
 from sdo_reborn.platforms import native
+from tools import py2exe_entry
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -40,8 +41,10 @@ class PackagingAssetsTests(unittest.TestCase):
                 path.write_bytes(b'fixture')
             modules = {}
             for name, files in {
-                'webview': ('lib/runtime.dll', 'js/api.js', 'js/finish.js'), 'pythonnet': ('runtime/Python.Runtime.dll',),
-                'clr_loader': ('ffi/dlls/ClrLoader.dll',),
+                'webview': ('lib/Microsoft.Web.WebView2.Core.dll', 'lib/Microsoft.Web.WebView2.WinForms.dll',
+                            'lib/runtimes/win-x64/native/WebView2Loader.dll', 'js/api.js', 'js/finish.js'),
+                'pythonnet': ('runtime/Python.Runtime.dll',),
+                'clr_loader': ('ffi/dlls/amd64/ClrLoader.dll',),
                 'pypdfium2_raw': ('pdfium.dll', 'version.json'), 'pypdfium2': ('version.json',),
                 'clr': (),
             }.items():
@@ -74,7 +77,7 @@ class PackagingAssetsTests(unittest.TestCase):
             (root / 'vcruntime140.dll').write_bytes(b'runtime')
             (root / 'vcruntime140_1.dll').write_bytes(b'extension')
             with (
-                patch.object(sys, 'argv', ['build_py2exe.py', str(bundle), str(fixed_runtime)]),
+                patch.object(sys, 'argv', ['build_py2exe.py', str(bundle), str(fixed_runtime), '1.51']),
                 patch.object(sys, 'base_prefix', str(root)),
                 patch.object(sys, 'path', sys.path.copy()),
                 patch.object(packager, 'find_spec', side_effect=modules.get),
@@ -86,6 +89,14 @@ class PackagingAssetsTests(unittest.TestCase):
             self.assertEqual(options['optimize'], 2)
             self.assertTrue({'unittest', 'test', 'pydoc', 'pdb', 'doctest', 'distutils'} <= set(options['excludes']))
             self.assertTrue((bundle / '_internal/webview2/msedgewebview2.exe').is_file())
+            internal = bundle / '_internal'
+            for dll in py2exe_entry.RUNTIME_FILES:
+                self.assertFalse((internal / dll).exists())
+            py2exe_entry.prepare_runtime(internal)
+            for dll in py2exe_entry.RUNTIME_FILES:
+                self.assertEqual((internal / dll).read_bytes(), b'fixture')
+            self.assertEqual((internal / 'web/version.txt').read_text().strip(), '1.51.0')
+            self.assertEqual((web / 'version.txt').read_bytes(), b'fixture')
             copied = bundle / '_internal/web'
             self.assertEqual({file.name for file in copied.iterdir()}, set(runtime))
             self.assertTrue((bundle / '_internal/osek-linux-core.exe').is_file())
@@ -115,7 +126,9 @@ class PackagingAssetsTests(unittest.TestCase):
                 patch.object(sys, 'path', sys.path.copy()),
             ):
                 main_code = next(item for item in code.co_consts if isinstance(item, types.CodeType) and item.co_name == 'main')
-                entry = types.FunctionType(main_code, {'sys': sys, 'Path': Path})
+                namespace = dict(vars(py2exe_entry), prepare_runtime=Mock(),
+                                 load_windows_runtime=Mock(), check_webview_runtime=Mock())
+                entry = types.FunctionType(main_code, namespace)
                 with self.assertRaisesRegex(RuntimeError, 'web/index.html'):
                     entry()
 

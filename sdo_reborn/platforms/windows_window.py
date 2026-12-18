@@ -2,7 +2,7 @@
 
 import ctypes
 
-from ..diagnostic_log import logger
+from ..diagnostic_log import log_path, logger
 
 
 def initial_window_size(width, height, dpi, area_width, area_height):
@@ -19,6 +19,7 @@ def center_in_work_area(window):
     width, height = initial_window_size(
         window.initial_width, window.initial_height, form.DeviceDpi, area.Width, area.Height,
     )
+    logger.info("window_layout width=%d height=%d dpi=%d", width, height, form.DeviceDpi)
     form.StartPosition = FormStartPosition.Manual
     form.MinimumSize = Size(0, 0)
     form.SetBounds(
@@ -74,8 +75,9 @@ def require_webview2():
     logger.error("webview2_runtime_missing")
     ctypes.windll.user32.MessageBoxW(
         None,
-        "Для запуска ОСЭК нужен Microsoft Edge WebView2 Runtime. Установите его с сайта Microsoft и запустите приложение снова.",
+        "Встроенный WebView2 недоступен. Распакуйте весь архив ОСЭК в новую папку."
+        + (f"\n\nЖурнал для диагностики\n{log_path()}" if log_path() else ""),
         "ОСЭК-Remastered",
         0x10,
     )
-    raise SystemExit(1)
+    raise SystemExit(10)

@@ -1,6 +1,7 @@
 import io
 import logging
 import sys
+import threading
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -99,6 +100,7 @@ class DiagnosticsTests(unittest.TestCase):
             patch.object(diagnostic_log, "LOG_FILE", Path(directory) / "events.txt"),
             patch.object(diagnostic_log, "logger", logger),
             patch.object(sys, "excepthook"),
+            patch.object(threading, "excepthook"),
             patch.object(logging.root, "handle") as root_handle,
         ):
             try:
@@ -111,6 +113,69 @@ class DiagnosticsTests(unittest.TestCase):
                 text = (Path(directory) / "events.txt").read_text()
                 self.assertIn("RuntimeError", text)
                 self.assertNotIn("private-key", text)
+            finally:
+                for handler in logger.handlers[:]:
+                    handler.close()
+                    logger.removeHandler(handler)
+
+    def test_early_log_links_failures_and_sanitizes_ui_and_worker_errors(self):
+        logger = logging.getLogger("diag-isolated")
+        with (
+            TemporaryDirectory() as temp,
+            patch.object(diagnostic_log, "LOG_FILE", Path(temp) / "Журнал.log"),
+            patch.object(diagnostic_log, "logger", logger),
+            patch.object(app, "logger", logger),
+            patch.object(sys, "excepthook"),
+            patch.object(threading, "excepthook"),
+        ):
+            try:
+                diagnostic_log.setup_logging()
+                diagnostic_log.setup_logging()
+                bridge = app.Bridge()
+                self.addCleanup(bridge.client.close)
+                bridge.log_event("startup", "frame_ready")
+                self.assertTrue(bridge._frame_ready.is_set())
+                bridge.log_event("ui_error", "script:340:12")
+                for event in ("course", "message_open", "tab", "button", "ui_error"):
+                    bridge.log_event(event, "private-key")
+                try:
+                    try:
+                        raise PermissionError(13, "private-key", "private-user")
+                    except PermissionError as error:
+                        raise RuntimeError("private-key") from error
+                except RuntimeError as error:
+                    threading.excepthook(SimpleNamespace(exc_type=type(error), exc_value=error,
+                                                         exc_traceback=error.__traceback__))
+                webview = diagnostic_log.WebViewEvents()
+                webview.emit(logging.LogRecord("pywebview", logging.ERROR, "ui.py", 8,
+                             "WebView2 initialization failed with exception: private-key (0x80004001)", (), None))
+                log = Path(bridge.get_log_path()).read_text(encoding="utf-8")
+                self.assertEqual(log.count("python_start"), 1)
+                for marker in (diagnostic_log.RUN_ID, "frame_ready", "340:12", "uncaught_thread_error",
+                               "0x80004001", "RuntimeError", "PermissionError errno=13"):
+                    self.assertIn(marker, log)
+                self.assertNotIn("private-", log)
+            finally:
+                for handler in logger.handlers[:]:
+                    handler.close()
+                    logger.removeHandler(handler)
+
+    def test_log_rotates_and_keeps_only_two_backups(self):
+        logger = logging.getLogger("diag-rotation")
+        with (
+            TemporaryDirectory() as temp,
+            patch.object(diagnostic_log, "LOG_FILE", Path(temp) / "events.txt"),
+            patch.object(diagnostic_log, "MAX_BYTES", 400),
+            patch.object(diagnostic_log, "logger", logger),
+            patch.object(sys, "excepthook"),
+            patch.object(threading, "excepthook"),
+        ):
+            try:
+                diagnostic_log.setup_logging()
+                for index in range(50):
+                    logger.info("test_event %d", index)
+                self.assertEqual(len(list(Path(temp).glob("events.txt*"))), 3)
+                self.assertIn("test_event 49", diagnostic_log.log_path().read_text())
             finally:
                 for handler in logger.handlers[:]:
                     handler.close()

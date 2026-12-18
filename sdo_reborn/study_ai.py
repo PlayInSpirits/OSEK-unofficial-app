@@ -200,15 +200,22 @@ class StudyAI:
             for attempt, delay in enumerate(delays, 1):
                 if delay:
                     time.sleep(delay)
-                response = requests.post(url, headers={"x-goog-api-key": key}, json=body,
-                                         timeout=(7, read_timeout),
-                                         allow_redirects=False)
+                started = time.monotonic()
+                logger.info("gemini_request kind=%s attempt=%d timeout=%d", kind, attempt, read_timeout)
+                try:
+                    response = requests.post(url, headers={"x-goog-api-key": key}, json=body,
+                                             timeout=(7, read_timeout), allow_redirects=False)
+                except requests.RequestException as error:
+                    logger.warning("gemini_failed kind=%s attempt=%d type=%s ms=%d", kind, attempt,
+                                   type(error).__name__, (time.monotonic() - started) * 1000)
+                    raise
+                logger.info("gemini_response kind=%s attempt=%d http=%d ms=%d", kind, attempt,
+                            response.status_code, (time.monotonic() - started) * 1000)
                 if response.status_code != 503 or attempt == len(delays):
                     break
                 response.close()
-                logger.info("gemini_retry kind=%s http=503 attempt=%d", kind, attempt)
+                logger.info("gemini_retry kind=%s http=503 attempt=%d delay=%d", kind, attempt, delays[attempt])
             with response:
-                logger.info("gemini_response kind=%s http=%d", kind, response.status_code)
                 if response.status_code == 429:
                     raise AIError(gemini_quota_error(response))
                 if response.status_code == 503:
@@ -235,10 +242,12 @@ class StudyAI:
                     raise AIError(f"Gemini недоступен (HTTP {response.status_code}). Повторите попытку позже.")
                 candidates = response.json().get("candidates") or []
                 if not candidates or candidates[0].get("finishReason") != "STOP":
+                    logger.warning("gemini_incomplete kind=%s candidates=%d", kind, len(candidates))
                     raise AIError("Gemini не вернул полный ответ.")
                 parts = candidates[0].get("content", {}).get("parts", [])
                 answer = "".join(part.get("text", "") for part in parts if not part.get("thought")).strip()
                 if not answer:
+                    logger.warning("gemini_empty kind=%s", kind)
                     raise AIError("Gemini вернул пустой ответ.")
                 return answer
         if kind == "question":

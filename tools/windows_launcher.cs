@@ -7,34 +7,138 @@ using System.Security.Principal;
 
 internal static class Launcher
 {
+    private static readonly string RunId = Guid.NewGuid().ToString("N").Substring(0, 12);
+    private static readonly int LauncherId = Process.GetCurrentProcess().Id;
+    private static string logFile;
+    private static bool tempLog;
+    private static bool test;
+
+    private static void Log(string message)
+    {
+        try
+        {
+            using (var stream = new FileStream(logFile, FileMode.Append, FileAccess.Write,
+                                               FileShare.ReadWrite | FileShare.Delete))
+            using (var writer = new StreamWriter(stream, new System.Text.UTF8Encoding(false)))
+                writer.WriteLine("{0:yyyy-MM-dd HH:mm:ss,fff} run={1} pid={2} launcher {3}",
+                                 DateTime.Now, RunId, LauncherId, message);
+        }
+        catch (Exception) { } // Never block a launch if the log is unavailable.
+    }
+
+    private static void OpenLog()
+    {
+        foreach (bool temporary in new[] { false, true })
+        {
+            try
+            {
+                string baseDir = temporary ? Path.GetTempPath()
+                    : Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                if (String.IsNullOrEmpty(baseDir))
+                    continue;
+                string dir = Path.Combine(baseDir, "ОСЭК-Remastered");
+                Directory.CreateDirectory(dir);
+                string file = Path.Combine(dir, "OSEK-Diagnostics.log");
+                // Limit growth even if the Python child cannot start at all.
+                if (File.Exists(file) && new FileInfo(file).Length >= 2000000)
+                {
+                    if (File.Exists(file + ".1"))
+                    {
+                        File.Delete(file + ".2");
+                        File.Move(file + ".1", file + ".2");
+                    }
+                    File.Move(file, file + ".1");
+                }
+                using (File.Open(file, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete)) { }
+                logFile = file;
+                tempLog = temporary;
+                return;
+            }
+            catch (Exception) { }
+        }
+    }
+
+    private static void LogError(string stage, Exception error)
+    {
+        Log(stage + " error=" + error.GetType().Name + " hresult=0x"
+            + Marshal.GetHRForException(error).ToString("X8"));
+    }
+
+    private static void ShowError(string reason)
+    {
+        if (!test)
+        {
+            string note = logFile == null ? "" : "\n\nЖурнал для диагностики\n" + logFile;
+            MessageBoxW(IntPtr.Zero, reason + note, "ОСЭК-Remastered", 0x10);
+        }
+    }
+
     [STAThread]
     private static int Main(string[] args)
     {
+        test = args.Length == 1 && args[0] == "--packaging-check";
+        OpenLog();
+        try
+        {
+            Log("start os=" + Environment.OSVersion.Version + " clr=" + Environment.Version
+                + " bits=" + (IntPtr.Size * 8) + " self_test=" + test);
+            return Run();
+        }
+        catch (Exception error)
+        {
+            LogError("launcher_failed", error);
+            ShowError("Не удалось запустить ОСЭК. Проверьте, что архив полностью распакован.");
+            return 1;
+        }
+    }
+
+    private static int Run()
+    {
         string root = AppDomain.CurrentDomain.BaseDirectory;
         string executable = Process.GetCurrentProcess().MainModule.FileName;
-        bool test = args.Length == 1 && args[0] == "--packaging-check";
         string internalDir = Path.Combine(root, "_internal");
         string runtime = Path.Combine(internalDir, "webview2");
-        if (!File.Exists(Path.Combine(runtime, "msedgewebview2.exe")) || !PrepareRuntime(runtime))
+        string childPath = Path.Combine(internalDir, "OSEK-App.exe");
+        bool webview = File.Exists(Path.Combine(runtime, "msedgewebview2.exe"));
+        bool childExists = File.Exists(childPath);
+        bool library = File.Exists(Path.Combine(internalDir, "library.zip"));
+        Log("bundle webview2=" + webview + " child=" + childExists + " library=" + library
+            + " path_length=" + internalDir.Length);
+        if (!childExists || !library || !webview)
         {
-            if (!test)
-                MessageBoxW(IntPtr.Zero, "Не удалось открыть встроенный WebView2. Распакуйте весь архив ОСЭК в локальную папку с доступом на запись.", "ОСЭК-Remastered", 0x10);
+            Log("bundle_incomplete");
+            ShowError("В папке ОСЭК не хватает файлов. Распакуйте весь архив в новую локальную папку.");
+            return 1;
+        }
+        Log("webview2_permissions_start");
+        if (!PrepareRuntime(runtime))
+        {
+            ShowError("Не удалось открыть встроенный WebView2. Распакуйте весь архив ОСЭК в локальную папку с доступом на запись.");
             return 1;
         }
         if (!test)
             UpdateShortcut(executable, root);
 
-        var start = new ProcessStartInfo(Path.Combine(internalDir, "OSEK-App.exe"));
+        var start = new ProcessStartInfo(childPath);
         start.WorkingDirectory = internalDir;
         start.UseShellExecute = false;
         if (test)
             start.Arguments = "--packaging-check";
         start.EnvironmentVariables["WEBVIEW2_BROWSER_EXECUTABLE_FOLDER"] = runtime;
-        start.EnvironmentVariables["OSEK_LAUNCHER_PID"] = Process.GetCurrentProcess().Id.ToString();
+        start.EnvironmentVariables["OSEK_LAUNCHER_PID"] = LauncherId.ToString();
+        start.EnvironmentVariables["OSEK_RUN_ID"] = RunId;
+        start.EnvironmentVariables["OSEK_LOG_TEMP"] = tempLog ? "1" : "0";
+        Log("child_start");
         using (var child = Process.Start(start))
         {
+            Log("child_started pid=" + child.Id);
             child.WaitForExit();
-            return child.ExitCode;
+            int exit = child.ExitCode;
+            Log("child_exit code=" + exit + " hex=0x" + exit.ToString("X8"));
+            // Exit 10 means the child already displayed the stage-specific dialog.
+            if (exit != 0 && exit != 10)
+                ShowError("ОСЭК завершилась с ошибкой. Код 0x" + exit.ToString("X8") + ".");
+            return exit;
         }
     }
 
@@ -68,14 +172,12 @@ internal static class Launcher
             }
             if (changed)
                 Directory.SetAccessControl(runtime, permissions);
+            Log("webview2_permissions_ok changed=" + changed);
             return true;
         }
-        catch (UnauthorizedAccessException)
+        catch (Exception error)
         {
-            return false;
-        }
-        catch (IOException)
-        {
+            LogError("webview2_permissions_failed", error);
             return false;
         }
     }
@@ -102,9 +204,9 @@ internal static class Launcher
             Marshal.FinalReleaseComObject(shortcut);
             Marshal.FinalReleaseComObject(shell);
         }
-        catch (Exception)
+        catch (Exception error)
         {
-            // Start menu redirection or local policy must not prevent startup.
+            LogError("shortcut_failed", error);
         }
     }
 }

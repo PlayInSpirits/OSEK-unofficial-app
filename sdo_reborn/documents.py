@@ -108,6 +108,7 @@ class StudentFiles:
         except (OSError, subprocess.SubprocessError) as error:
             logger.warning("pdf_cache_read_failed type=%s", type(error).__name__)
             content = b""
+        logger.info("pdf_cache hit=%d", bool(content))
         if not content:
             content = self._download_pdf(url, is_public)
             if not content.startswith(b"%PDF-"):
@@ -120,6 +121,7 @@ class StudentFiles:
                 raise SDOError("Не удалось прочитать PDF СДО") from None
             try:
                 native.run("store-pdf", cache, cache_key, data=content)
+                logger.info("pdf_cache_stored bytes=%d", len(content))
             except (OSError, subprocess.SubprocessError) as error:
                 logger.warning("pdf_cache_write_failed type=%s", type(error).__name__)
         self.pdf_url, self.pdf_data = cache_key, content
@@ -154,9 +156,11 @@ class StudentFiles:
             try:
                 with pypdfium2.PdfDocument(saved) as document:
                     if len(document):
+                        logger.info("lesson_pdf_cache hit=1 pages=%d", len(document))
                         return saved
             except pypdfium2.PdfiumError:
-                pass
+                logger.warning("lesson_pdf_cache_invalid")
+        logger.info("lesson_pdf_cache hit=0")
         return b""
 
     def lesson_pdf(self, url, describe):
@@ -209,6 +213,7 @@ class StudentFiles:
                 # The topic alias avoids looking up the HTML on subsequent opens.
                 content_cache.store(cache, pdf)
                 return pdf
+        logger.info("lesson_pdf_fallback links=%d pages=%d", len(links), len(pages))
         if not pages or len(pages) > 400:
             raise SDOError("СДО не предоставила доступный PDF или страницы этой темы")
         output = io.BytesIO()

@@ -123,7 +123,7 @@ let selectedDayEvents = null;
 const monthFormat = new Intl.DateTimeFormat('ru-RU', {month: 'long', year: 'numeric'});
 const dayFormat = new Intl.DateTimeFormat('ru-RU', {dateStyle: 'full'});
 const navGroups = [...document.querySelectorAll('.nav-group')];
-const logAction = (kind, detail = '') => { const task = window.pywebview?.api?.log_event(kind, String(detail)); if (task?.catch) task.catch(() => {}); };
+const logAction = (kind, detail = '') => { const task = window.pywebview?.api?.log_event?.(kind, String(detail)); if (task?.catch) task.catch(() => {}); };
 
 function animateIn(node) {
   if (!node || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
@@ -2281,7 +2281,7 @@ let displayedCourse = null;
 async function selectCourse(course, keepVisible = false) {
   const version = ++topicVersion;
   displayedCourse = course;
-  logAction('course', course.id);
+  logAction('course');
   $('course-heading').textContent = course.title;
   if (!keepVisible) empty($('assignment-list'), 'Загружаю темы…');
   const id = new URL(course.url).searchParams.get('id') || course.id;
@@ -2473,13 +2473,17 @@ function rememberProfile(data) {
 }
 
 async function init() {
+  logAction('startup', 'bridge_ready');
+  requestAnimationFrame(() => requestAnimationFrame(() => logAction('startup', 'frame_ready')));
   showReleaseStatus().catch(() => logAction('ui_error', 'release_status_failed'));
   const settings = await window.pywebview.api.settings();
+  logAction('startup', 'settings_ready');
   nativeDrag = settings.nativeDrag === true;
   $('notification-sounds').checked = settings.sounds === true;
   applyAppearance(settings.theme);
   savedAppearance = document.body.dataset.theme;
   const result = await window.pywebview.api.bootstrap();
+  logAction('startup', 'bootstrap_ready');
   $('username').value = result.username || '';
   if (result.saved) {
     $('resume-state').classList.remove('hidden'); $('login-form').classList.add('hidden');
@@ -2947,7 +2951,7 @@ for (const region of document.querySelectorAll('.login-drag, .app-header')) {
   });
 }
 window.addEventListener('pywebviewready', init);
-window.addEventListener('error', event => logAction('ui_error', event.message || 'unknown'));
+window.addEventListener('error', event => logAction('ui_error', 'script:' + (event.lineno || 0) + ':' + (event.colno || 0)));
 window.addEventListener('unhandledrejection', () => logAction('ui_error', 'promise_rejected'));
 document.addEventListener('click', event => { const button = event.target.closest('button'); if (button?.id) logAction('button', button.id); });
 
@@ -3021,7 +3025,7 @@ $('back-to-conversations').addEventListener('click', () => {
 
 async function openConversation(item) {
   currentConversation = item;
-  logAction('message_open', item.id);
+  logAction('message_open');
   $('conversation-title').textContent = item.name;
   $('message-form').classList.add('hidden');
   if (!item.id) {
