@@ -17,12 +17,12 @@ from zipfile import BadZipFile, ZipFile
 import requests
 
 from .. import release_catalog
+from ..release_transfer import download_verified, TransferError
 from ..diagnostic_log import LOG_DIR, logger
 from ..update_journal import acknowledge_launch
 from .native import application_executable
 
 BUNDLE_NAME = "ОСЭК-Remastered"
-MAX_ARCHIVE = 512 * 1024 * 1024
 MAX_BUNDLE = 1280 * 1024 * 1024
 UPDATE_FAILURE = LOG_DIR / "update-error.txt"
 
@@ -35,27 +35,8 @@ def check_release(installed):
     return release_catalog.check_release(installed, "windows")
 
 
-def download_bundle(release, archive: Path, on_progress):
-    size = release["size"]
-    if not release["sha256"] or not 0 < size <= MAX_ARCHIVE:
-        raise UpdateError("GitHub не предоставил корректную контрольную сумму или размер архива.")
-    digest = hashlib.sha256()
-    received = 0
-    deadline = time.monotonic() + 180
-    with requests.get(release["asset"], stream=True, timeout=(7, 25)) as response:
-        response.raise_for_status()
-        with archive.open("xb") as output:
-            for chunk in response.iter_content(128 * 1024):
-                if time.monotonic() > deadline:
-                    raise UpdateError("Истекло время скачивания.")
-                received += len(chunk)
-                if received > size:
-                    raise UpdateError("Размер архива отличается от указанного GitHub.")
-                output.write(chunk)
-                digest.update(chunk)
-                on_progress(received, size)
-    if received != size or digest.hexdigest() != release["sha256"]:
-        raise UpdateError("Контрольная сумма скачанного архива не совпала.")
+def download_bundle(release, archive: Path, report):
+    download_verified(release, archive, "windows", report)
 
 
 def unpack_bundle(archive: Path, stage: Path, version: str):
@@ -145,20 +126,22 @@ def verified_cached(release):
         return False
 
 
-def download_release(release):
+def download_release(release, report=lambda *_: None):
     archive = _cached_archive(release)
     temporary = None
     try:
         archive.parent.mkdir(parents=True, exist_ok=True)
+        if archive.is_file():
+            report("verify", None, None)
         if not _verified_archive(release, archive):
             handle, filename = tempfile.mkstemp(dir=archive.parent, suffix='.part')
             os.close(handle)
             temporary = Path(filename)
             temporary.unlink()
-            download_bundle(release, temporary, lambda received, total: None)
+            download_bundle(release, temporary, report)
             temporary.replace(archive)
         return {**release, 'ok': True, 'ready': True}
-    except (OSError, requests.RequestException, UpdateError) as error:
+    except (OSError, ValueError, requests.RequestException, TransferError, UpdateError) as error:
         logger.warning('release_download_failed type=%s', type(error).__name__)
         return {**release, 'ok': False, 'error': 'Не удалось скачать или проверить архив. Повторите попытку.'}
     finally:

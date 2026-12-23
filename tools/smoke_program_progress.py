@@ -36,9 +36,9 @@ with sync_playwright() as pw:
         }""")
         p.wait_for_function('!!window.hold')
         meter=p.locator('#home-progress-total')
-        # Plan 10 has no measurements yet: five 100% plus four 10% programs give 60%, not 54% or zero.
-        assert meter.is_visible() and meter.get_attribute('aria-valuenow')=='60'
-        assert p.locator('#home-progress-explanation').inner_text()=='По доступным данным'
+        # The initial partial responses are not an overall snapshot; show a neutral bar until collection settles.
+        assert meter.is_visible() and meter.get_attribute('aria-valuenow') is None
+        assert 'Собираем данные' in p.locator('#home-progress-explanation').inner_text()
         p.evaluate('window.allowLast=true;window.hold()')
         p.wait_for_function("document.querySelector('#home-progress-total').getAttribute('aria-valuenow')==='55'")
         number=p.locator('#home-progress-total-value')

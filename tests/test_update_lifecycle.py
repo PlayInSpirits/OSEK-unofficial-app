@@ -282,11 +282,13 @@ class BridgeInstallTests(unittest.TestCase):
         b = self.opened()
         item = self.catalog()
         called, done = threading.Event(), threading.Event()
-        def download(r):
+        def download(r, report):
+            report("download", 23, 100)
             called.set(); done.wait(2); return {**r, "ready": True}
         with patch.object(app, "check_release", return_value=item), patch.object(app, "download_release", download):
             t = threading.Thread(target=lambda: b.refresh_update(background=True)); t.start()
             self.assertTrue(called.wait(1))
-            self.assertEqual(b.check_for_update(), {"checked": True, "supported": True, "working": True, "version":"1.70.0"})
+            self.assertEqual(b.check_for_update(), {"checked": True, "supported": True, "working": True, "version":"1.70.0",
+                                                  "phase":"download", "received":23, "total":100})
             done.set(); t.join(2)
             self.assertTrue(b.check_for_update()["ready"])

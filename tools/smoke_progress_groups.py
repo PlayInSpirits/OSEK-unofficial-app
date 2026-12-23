@@ -40,7 +40,7 @@ def main():
         page=ctx.new_page()
         page.on('pageerror',lambda e: errors.append(str(e)))
         page.goto((ROOT/'web/index.html').as_uri());page.evaluate(SETUP)
-        wait(page,"!progressLoading && $('home-progress-total-value').textContent==='74%'")
+        wait(page,"!progressLoading && $('home-progress-total-value').textContent==='56,7%'")
         assert page.evaluate(GROUPS)==['debt','current','done']
         assert page.locator('#home-progress .progress-course-name').all_inner_texts()==[
             'Математика','История России','Основы финансовой грамотности']

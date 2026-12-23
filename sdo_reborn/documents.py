@@ -37,7 +37,11 @@ class StudentFiles:
                 with self.client._request("GET", url, stream=True) as response:
                     if urlparse(response.url).path != "/login/index.php":
                         result = bytearray()
+                        policy = (getattr(self.client, "before_background_read", None)
+                                  if urlparse(url).path.startswith(("/theme/", "/pluginfile.php/")) else None)
                         for part in response.iter_content(chunk_size=65536):
+                            if policy:
+                                policy()  # a deferred asset closes here without caching a partial image
                             if len(result) + len(part) > limit:
                                 raise SDOError("Файл слишком большой для встроенного просмотра")
                             result.extend(part)

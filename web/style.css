@@ -1972,9 +1972,6 @@ body[data-theme] .course-plan-filters select:not([multiple]):not([size]) { appea
 .progress-explanation { margin:3px 5px 10px 0; font-size:.8rem; line-height:1.35; overflow-wrap:anywhere; }
 .progress-heading .progress-course-name { min-width:0; overflow-wrap:anywhere; }
 
-.plan-diagnostic { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; min-width:0; }
-.plan-diagnostic button { max-width:100%; overflow-wrap:anywhere; }
-.plan-diagnostic textarea { flex:0 0 100%; max-width:100%; min-height:5rem; }
 
 /* Only populated groups exist: a fine divider like the one between study-plan rows. */
 #home-progress:has(> .progress-group) { row-gap:11px; }
@@ -1982,3 +1979,36 @@ body[data-theme] .course-plan-filters select:not([multiple]):not([size]) { appea
   display:grid; row-gap:16px; min-inline-size:0;
   border-block-start:1px solid var(--border); padding-block-start:10px;
 }
+
+/* The system <progress> was stripped of native appearance in our WebViews:
+   an explicit fill remains legible for determinate AND indeterminate stages. */
+#update-dialog {
+  color:var(--desk-ink); background:var(--desk-panel); border-color:var(--desk-border);
+}
+#update-dialog:focus { outline:none; }
+.update-kicker { color:var(--desk-link); font-size:.75rem; font-weight:700; letter-spacing:.075em; text-transform:uppercase; margin:0 0 .45rem; }
+#update-dialog-status {color:var(--desk-dim);margin:.55rem 0 1.15rem;}
+.update-readout {display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:.2rem .7rem;line-height:1.55;}
+.update-readout strong {font-size:.92rem;}
+#update-amount,.update-inline-detail {font-size:.82rem;font-variant-numeric:tabular-nums;color:var(--desk-dim);}
+.update-meter {display:block;position:relative;overflow:hidden;height:.55rem;width:100%;margin-top:.45rem;border-radius:999px;background:var(--desk-tint);box-shadow:inset 0 0 0 1px var(--desk-border);}
+.update-meter > span {display:block;height:100%;width:0;border-radius:inherit;background:linear-gradient(95deg,var(--desk-main),var(--desk-link));}
+.update-meter.indeterminate > span {width:39%;animation:osek-update-busy 1.35s ease-in-out infinite alternate;}
+@keyframes osek-update-busy {from{transform:translateX(0);}to{transform:translateX(156%);}}
+.update-inline-detail:not(:empty) {display:block; margin-top:.15rem;}
+.update-waiting .update-meter {max-width:30rem;height:.36rem;}
+#update-dialog .update-actions:has(> .hidden:only-child) {display:none;}
+@media (prefers-reduced-motion:reduce) {
+  .update-meter.indeterminate > span {
+    animation:none;width:100%;
+    background:repeating-linear-gradient(120deg,var(--desk-link) 0 3px,var(--desk-tint) 3px 11px);
+  }
+}
+
+/* The teacher directory uses the same theme tokens/controls as Courses; long program names must not push out the term. */
+#page-curriculum .course-plan-title { flex-basis:18rem; overflow-wrap:anywhere; }
+#page-curriculum .course-plan-filters { display:grid; grid-template-columns:minmax(0,1.5fr) minmax(0,1fr); inline-size:min(100%,36rem); }
+#page-curriculum .course-plan-filters select { inline-size:100%; min-inline-size:0; }
+#curriculum-list > .plan-course-note { grid-column:1 / -1; }
+@media (max-width:32rem) { #page-curriculum .course-plan-filters { grid-template-columns:minmax(0,1fr); } }
+#curriculum-list .curriculum-closed-title { color:var(--desk-dim); }

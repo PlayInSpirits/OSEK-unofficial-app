@@ -19,9 +19,21 @@ BASE = "https://sdo.i-spo.ru"
 HOST = "sdo.i-spo.ru"
 USER_AGENT = "OSEK-Linux (unofficial student desktop client)"
 
+# Moodle dispatches these data reads as POST; never infer read-only from arbitrary
+# method names. Mutations/uploads and their redirects keep original semantics.
+_BACKGROUND_AJAX_READS = frozenset({
+    "core_calendar_get_action_events_by_timesort", "core_calendar_get_calendar_event_by_id",
+    "message_popup_get_popup_notifications", "message_popup_get_unread_popup_notification_count",
+    "core_message_get_conversations", "core_message_get_self_conversation",
+})
+
 
 class SDOError(Exception):
     """A deliberately non-sensitive error displayed to the user."""
+
+
+class CourseAccessRevoked(SDOError):
+    """The refreshed, fully verified portal scope no longer offers the exact link."""
 
 
 class SDONotFound(SDOError):
@@ -81,6 +93,8 @@ def student_card_notice(soup, program):
 
 class SDOClient:
     def __init__(self):
+        self.before_background_read = None
+        self.pace_background_read = None
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": USER_AGENT})
         self.username: str | None = None
@@ -88,24 +102,42 @@ class SDOClient:
         self._last_request = 0.0
         self.dashboard_html = ""
         self._program_starts = {}
+        self._plan_identity = None  # short-lived and scoped to this authenticated client only
 
     def close(self):
+        self._plan_identity = None
+        self.dashboard_html = ""
         self._password = None
         self.session.close()
 
-    def _request(self, method: str, path: str, *, data=None, json=None, stream=False, headers=None) -> requests.Response:
+    def _request(self, method: str, path: str, *, data=None, json=None, stream=False, headers=None,
+                 readonly_ajax=False) -> requests.Response:
         url = safe_url(path)
+        from .plan_periods import period_route
+        period_scope = period_route(url, BASE+"/") if method.upper()=="GET" and "periodid=" in url else None
+        # Only independent reads may yield. Login mutates cookies, uploads and
+        # every redirect from a POST are one atomic operation and never retried here.
+        path_only = urlparse(url).path
+        # A decorative course/avatar asset is also a bounded, discardable GET.
+        # Other streamed transfers (uploads, rendered documents) are unchanged.
+        independent_get = method == "GET" and (not stream or path_only.startswith(("/theme/", "/pluginfile.php/"))) and path_only != "/login/index.php"
+        policy = getattr(self, "before_background_read", None) if independent_get or readonly_ajax else None
         for hop in range(6):
+            hop_policy = policy if independent_get or hop == 0 else None
+            if hop_policy:
+                hop_policy()
             area = next((name for name in ("login", "course", "mod/quiz", "mod/assign", "mod/gbooks",
                                             "pluginfile.php", "repository", "calendar", "message", "lib/ajax")
                          if urlparse(url).path.startswith("/" + name)), "other")
             elapsed = time.monotonic() - self._last_request
             if elapsed < 0.5:
-                time.sleep(0.5 - elapsed)
+                pace = getattr(self, "pace_background_read", None) if hop_policy else None
+                (pace or time.sleep)(0.5 - elapsed)
             try:
                 started = time.monotonic()
+                timeout = hop_policy() if hop_policy else 20
                 response = self.session.request(
-                    method, url, data=data, json=json, timeout=20, allow_redirects=False,
+                    method, url, data=data, json=json, timeout=timeout, allow_redirects=False,
                     stream=stream, headers=headers,
                 )
             except requests.RequestException as error:
@@ -125,6 +157,13 @@ class SDOClient:
                 location = response.headers.get("Location", "")
                 response.close()
                 url = safe_url(urljoin(url, location))
+                if period_scope:
+                    if urlparse(url).path == "/login/index.php":
+                        raise _AuthenticationRequired("Сессия СДО истекла")
+                    next_scope = period_route(url, BASE+"/")
+                    if not next_scope or next_scope[1][:3] != period_scope[1][:3] or (
+                            period_scope[1][3] and next_scope[1][3] != period_scope[1][3]):
+                        raise SDOError("СДО перенаправила чтение за пределы выбранного периода")
                 if response.status_code in (301, 302, 303) and method.upper() == "POST":
                     method, data, json = "GET", None, None
                     headers = None
@@ -146,6 +185,8 @@ class SDOClient:
         username = username.strip()
         if not username or not password:
             raise SDOError("Введите логин и пароль")
+        self._plan_identity = None
+        self.dashboard_html = ""
         self.session.cookies.clear()
         page = self._request("GET", "/login/index.php").text
         token = _parse_native("parse-login-token", page)
@@ -184,6 +225,8 @@ class SDOClient:
     def dashboard(self) -> dict:
         html = self._get("/my/")
         self.dashboard_html = html
+        from .plan_periods import own_ids
+        self._plan_identity = (self.username, time.monotonic(), own_ids(BeautifulSoup(html, "html.parser")))
         return {
             "courses": [asdict(item) for item in parse_courses(html)],
             "events": [], "deadlines": [], "notifications": [],
@@ -191,11 +234,11 @@ class SDOClient:
         }
 
     def dashboard_panel(self, panel):
+        if panel == "calendar":
+            return {"events": [asdict(item) for item in parse_events(self._get("/calendar/view.php?view=upcoming"))]}
         html = self.dashboard_html
         if not html:
             raise SDOError("Сначала загрузите главную страницу")
-        if panel == "calendar":
-            return {"events": [asdict(item) for item in parse_events(self._get("/calendar/view.php?view=upcoming"))]}
         if panel == "deadlines":
             return {"deadlines": self.deadlines(html)}
         if panel == "notifications":
@@ -287,7 +330,28 @@ class SDOClient:
         if not isinstance(data, list) or not data:
             raise SDOError("СДО не подтвердила отправку сообщения")
 
-    def curriculum(self, pid: str) -> list[dict]:
+    def _plan_viewer(self, soup, pid):
+        from .plan_periods import own_ids, period_route
+        if not self.username:
+            return ""
+        found = own_ids(soup)
+        snapshot = self._plan_identity
+        fresh = snapshot and snapshot[0] == self.username and time.monotonic()-snapshot[1] < 600
+        if fresh:
+            found |= snapshot[2]
+        if not found and not fresh and any(
+                (route:=period_route(a["href"], BASE+"/")) and route[1][0]==pid
+                for a in soup.select("a[href*='periodid='][href*='viewuser=']")):
+            # One ordinary authenticated dashboard read if the plan has no account chrome.
+            # Its own profile/notification marker, not a candidate viewuser, establishes identity.
+            try:
+                found = own_ids(BeautifulSoup(self._get("/my/"), "html.parser"))
+            except SDOError:
+                return ""
+            self._plan_identity = (self.username, time.monotonic(), found)
+        return next(iter(found)) if len(found)==1 else "!" if found else ""
+
+    def curriculum(self, pid: str, *, only_context=None, only_semester="") -> list[dict]:
         if not pid.isdecimal():
             raise SDOError("Некорректная учебная программа")
         soup = BeautifulSoup(self._get(f"/?pid={pid}"), "html.parser")
@@ -295,14 +359,17 @@ class SDOClient:
         notice = student_card_notice(soup, pid)
         if notice:
             result.append({"title": notice["title"], "student_card": notice})
-        self._program_starts.pop(pid, None)
+        if only_context is None and not only_semester:
+            self._program_starts.pop(pid, None)
         for link in soup.select("a[href]"):
             if link.get_text(" ", strip=True).casefold() == "начать обучение":
                 url = safe_url(link["href"])
-                self._program_starts[pid] = url
+                if only_context is None and not only_semester:
+                    self._program_starts[pid] = url
                 return result + [{"title": "Начать обучение", "url": "", "start_program": pid}]
         from .curriculum import parse_plan
-        parsed = parse_plan(self, soup, pid, safe_url(f"/?pid={pid}"))
+        parsed = parse_plan(self, soup, pid, safe_url(f"/?pid={pid}"), viewer=self._plan_viewer(soup, pid),
+                            only_context=only_context, only_semester=only_semester)
         parsed[:0] = result
         return parsed
 
@@ -336,7 +403,8 @@ class SDOClient:
         payload = [{"index": 0, "methodname": method, "args": args}]
         try:
             response = self._request(
-                "POST", f"/lib/ajax/service.php?sesskey={match.group(1)}&info={method}", json=payload
+                "POST", f"/lib/ajax/service.php?sesskey={match.group(1)}&info={method}", json=payload,
+                **({"readonly_ajax": True} if method in _BACKGROUND_AJAX_READS else {}),
             )
             result = response.json()
             if isinstance(result, list) and result and not result[0].get("error") and "data" in result[0]:
@@ -382,11 +450,23 @@ class SDOClient:
         unread = self._ajax(page, "message_popup_get_unread_popup_notification_count", {"useridto": user_id})
         return {"unread": unread if isinstance(unread, int) else None}
 
-    def topics(self, course_url: str, html=None) -> list[dict]:
+    def topics(self, course_url: str, html=None, *, confirm_identity=False) -> list[dict]:
         parsed = urlparse(safe_url(course_url))
         if parsed.path != "/course/view.php" or not parse_qs(parsed.query).get("id"):
             raise SDOError("Некорректная ссылка на курс")
         soup = BeautifulSoup(self._get(course_url) if html is None else html, "html.parser")
+        if confirm_identity:
+            requested = parse_qs(parsed.query)["id"][0]
+            markers = {c[7:] for c in (soup.body.get("class",[]) if soup.body else [])
+                       if isinstance(c,str) and re.fullmatch(r"course-[0-9]+",c)}
+            canonical = soup.select_one("head link[rel~=canonical][href]")
+            if canonical:
+                route = urlparse(safe_url(urljoin(course_url, canonical["href"])))
+                if route.path != "/course/view.php":
+                    raise SDOError("СДО вернула другую страницу вместо предмета")
+                markers.update(parse_qs(route.query).get("id",[]))
+            if markers and markers != {requested}:
+                raise SDOError("СДО вернула страницу другого предмета")
         course = soup.select_one("#region-main .course-content")
         if not course:
             raise SDOError("СДО не вернула список тем этого курса")

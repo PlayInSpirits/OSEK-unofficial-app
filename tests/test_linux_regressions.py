@@ -142,7 +142,10 @@ class LinuxRegressions(unittest.TestCase):
             ]) as install,
         ):
             self.assertTrue(bridge.refresh_update(background=True)["ready"])
-            download.assert_called_once_with(release)
+            download.assert_called_once()
+            args = download.call_args.args
+            self.assertEqual(args[0], release)
+            self.assertTrue(callable(args[1]))
             install.assert_not_called()
             self.assertFalse(bridge.install_update()["ok"])
             self.assertTrue(bridge.check_for_update()["ready"])

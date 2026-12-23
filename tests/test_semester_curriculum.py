@@ -58,6 +58,19 @@ class SemesterCurriculumTests(unittest.TestCase):
         self.addCleanup(patch.stopall)
         patch.object(self.client, "_get", side_effect=get).start()
 
+    def test_saved_course_legacy_self_program_without_personal_period_marker_uses_fresh_full_plan(self):
+        # Generic read-only semester menu has no profile/viewuser marker: the narrow personal
+        # route cannot establish a scope. The same account's declared program and its own
+        # explicitly selected legacy semester still provide an exact, allowed course URL.
+        url=SITE+'/course/view.php?id=204&pid=12'
+        self.pages[url]='<div id="region-main"></div>'
+        desc={"kind":"course","courseId":"204","title":"История России"}
+        with patch.object(self.client,'topics',return_value=[]):
+            r=self.b.saved_plan_target("fixture",PID,"3",desc)
+        self.assertTrue(r["ok"]);self.assertEqual(r["data"]["index"],0)
+        self.assertEqual(self.seen.count(PLAN),2);self.assertEqual(self.seen.count(url),1)
+        self.assertEqual(self.seen[-1],url)
+
     def test_bridge_compiles_distinct_semesters_results_and_offered_actions(self):
         result = self.b.curriculum(PID)
         self.assertTrue(result['ok'])
@@ -243,8 +256,52 @@ class SemesterCurriculumTests(unittest.TestCase):
         self.assertTrue(all(term not in str(diag) for term in [
             'SECRET','privateKey', 'DEMO_TOKEN','Личная фамилия','Зачтено','37937',SITE,'/course','pid']))
         self.assertEqual(set(diag),{'format','selectedSemester','visibleCards','selectionSignals','controlKinds','semesters'})
-        self.assertTrue(all(set(s)=={'semester','state','reason','source'} for s in diag['semesters']))
+        self.assertEqual(diag['format'],'osek-plan-2')
+        self.assertTrue(all(set(s)=={'semester','state','reason','source','targets'} for s in diag['semesters']))
+        bad=next(s for s in diag['semesters'] if s['semester']=='5')
+        self.assertEqual(bad['targets'],[{'via':'data-url','kind':'root',
+                                  'hints':['mixedValues','otherKey','programMatches','semester']}])
         self.assertEqual(self.seen,['/',PLAN])
+
+    def test_program_specific_reports_explain_rejected_controls_without_navigation(self):
+        for pid,current,other in [('45','2','1'),('601','8','7')]:
+            with self.subTest(program=pid):
+                base=f'/?pid={pid}'
+                self.seen.clear()
+                self.pages['/']=f'<nav class="side-nav"><div class="myprograms"><a href="{base}">Обучение</a></div></nav>'
+                self.pages[base]=(f'<button class="dropdown-toggle">Семестр {current}</button>'
+                      f'<a href="/private-path?pid={pid}&sid=777&otherUserField=XXXXXXXX">Семестр {other}</a>'
+                      +'<a href="javascript:privateHandler()">Семестр 9</a>'
+                      +'<button role="option" disabled>Семестр 10</button>'
+                      +card('Безымянный','В процессе изучения'))
+                # Each run represents another independent plan / account session.
+                self.b.student_sections=StudentSections(self.client)
+                r=self.b.curriculum(pid)
+                self.assertEqual(self.seen,['/',base])
+                self.assertEqual(r['selectedSemester'],current)
+                sems={e['semester']:e for e in r['diagnostics']['semesters']}
+                self.assertEqual(set(sems),{current,other,'9','10'})
+                self.assertEqual(sems[other]['targets'],[{'kind':'otherPath','via':'href',
+                    'hints':['mixedValues','otherKey','programMatches','sid']}])
+                self.assertEqual(sems['9']['targets'][0]['kind'],'script')
+                self.assertEqual(sems['10']['targets'][0]['kind'],'disabled')
+                self.assertEqual(sems[current]['targets'][0]['kind'],'dropdown')
+                self.assertTrue(all(value not in str(r['diagnostics']) for value in [
+                    '777','XXXXXXXX','otherUserField','private-path','privateHandler', 'Безымянный']))
+                self.assertFalse(r['complete'])
+                self.assertTrue(all(not row['accessible'] for row in r['items']))
+
+    def test_explicit_same_plan_get_with_document_anchor_is_normalized_not_invented(self):
+        self.pages[PLAN]=('<button class="dropdown-toggle">Семестр 6</button>'
+            '<a href="/index.php?pid=12&amp;term=719#grid">Семестр 5</a>'
+            '<a href="#unrelated">Семестр 2</a>'+card('Сейчас','В процессе изучения'))
+        allowed=SITE+'/index.php?pid=12&term=719'
+        self.pages[allowed]='<h2>Семестр 5</h2>'+card('Архив','Зачтено')
+        r=self.b.curriculum(PID)
+        self.assertEqual(self.seen,['/',PLAN,allowed])
+        self.assertEqual([(i['semester'],i['status'],i['accessible']) for i in r['items']],
+                         [('6','active',False),('5','completed',False)])
+        self.assertEqual(next(s for s in r['diagnostics']['semesters'] if s['semester']=='2')['state'],'unavailable')
 
     def test_conflicting_current_labels_are_not_resolved_by_course_names(self):
         self.pages[PLAN]=('<button role="combobox">Семестр 1</button><button role="option" aria-selected="true">Семестр 3</button>'

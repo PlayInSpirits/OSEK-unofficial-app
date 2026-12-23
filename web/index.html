@@ -137,7 +137,11 @@
       </div>
     </header>
     <main class="content">
-      <p id="update-waiting" class="update-waiting hidden" role="status"></p>
+      <div id="update-waiting" class="update-waiting hidden">
+        <span id="update-waiting-text" role="status"></span>
+        <span id="update-inline-detail" class="update-inline-detail"></span>
+        <div id="update-inline-meter" class="update-meter" role="progressbar" aria-label="Обновление в фоне"><span></span></div>
+      </div>
       <div id="message" class="message hidden" role="status"></div>
       <section id="page-home" class="page">
         <div class="dashboard">
@@ -164,6 +168,7 @@
               </section>
               <section class="panel">
                 <h2 id="home-plan-heading">Учебный план</h2>
+                <p id="home-plan-cache-state" class="progress-explanation muted hidden" role="status"></p>
                 <div id="home-plan" class="dashboard-scroll" tabindex="0" role="region" aria-labelledby="home-plan-heading"></div>
               </section>
             </div>
@@ -195,9 +200,12 @@
         <div id="courses-list" class="plan-course-groups"></div>
       </section>
       <section id="page-curriculum" class="page hidden">
-        <div class="heading resource-heading">
-          <h1>Предметы и преподаватели</h1>
-          <label>Учебная программа <select id="curriculum-program"></select></label>
+        <div class="heading resource-heading course-plan-heading">
+          <h1 class="course-plan-title">Предметы и преподаватели</h1>
+          <div class="course-plan-filters">
+            <label>Учебная программа<select id="curriculum-program"></select></label>
+            <label>Семестр<select id="curriculum-semester"><option value="">Актуальные</option></select></label>
+          </div>
         </div>
         <div id="curriculum-list" class="course-grid"></div>
       </section>
@@ -362,9 +370,11 @@
     </form>
   </dialog>
   <dialog id="update-dialog" class="update-dialog" aria-labelledby="update-heading">
+    <p class="update-kicker" id="update-version-label"></p>
     <h2 id="update-heading">Обновление ОСЭК</h2>
     <p id="update-dialog-status" role="status"></p>
-    <progress id="dialog-update-progress" aria-label="Ход обновления"></progress>
+    <div id="update-readout" class="update-readout"><strong id="update-phase"></strong><span id="update-amount"></span></div>
+    <div id="dialog-update-progress" class="update-meter" role="progressbar" aria-label="Ход обновления"><span></span></div>
     <div class="update-actions">
       <button id="update-continue" type="button" class="ghost hidden">Продолжить работу</button>
     </div>

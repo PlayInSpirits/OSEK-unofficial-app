@@ -29,7 +29,7 @@ MOCK = """(() => {
    programs:async()=>({ok:true,data:[{id:'12',label:'Юриспруденция · демонстрационный учебный план',active:true}]}),
    curriculum:async()=>reply?({ok:true,complete:coverage,selectedSemester:'3',items:structuredClone(rows),semesters:structuredClone(semesters)}):({ok:false,error:'План недоступен'}),
    course_progress:async u=>{reads.push(u);const id=new URL(u).searchParams.get('id');return {ok:true,data:{completed:({21:2,31:5,32:0,33:3})[id],total:10}}},
-   topics:async u=>{opens.push(u);return {ok:true,data:{overview:[],items:[{kind:'quiz',title:'Тест по дисциплине',url:'https://sdo.i-spo.ru/mod/quiz/view.php?id=99'}]}}},course_filter:async()=>false,
+   topics:async u=>{if(!rows.some(r=>r.url===u && r.accessible))return {ok:false,denied:true,error:'Учебный план не подтверждает доступ к этому курсу.'};opens.push(u);return {ok:true,data:{overview:[],items:[{kind:'quiz',title:'Тест по дисциплине',url:'https://sdo.i-spo.ru/mod/quiz/view.php?id=99'}]}}},course_filter:async()=>false,
    student_section:async()=>({ok:true,data:{events:[]}}),activity_submit:async()=>{++mutations;throw Error('POST unexpected')},
  }};
 })()"""
@@ -62,7 +62,7 @@ def main():
                 p.locator('#client-caption').evaluate("e=>e.textContent='Демонстрационные данные · не подключено к СДО'")
                 args.shots.mkdir(parents=True,exist_ok=True)
                 p.screenshot(path=str(args.shots/f'{name}.png'),animations='disabled')
-        wait(p,"$('home-progress-total-value').textContent==='50%'")
+        wait(p,"$('home-progress-total-value').textContent==='25%'")
         assert p.locator('#home-progress .progress-course-name').all_inner_texts()==[
             'Математика','История России','Основы финансовой грамотности','Теория государства и права']
         assert p.locator('#home-plan a',has_text='Русский язык').count()==0
@@ -90,7 +90,10 @@ def main():
         p.locator('#course-back').click()
         p.locator('.app-header .nav-group > summary').first.click()
         p.locator('.app-header [data-page=curriculum]:visible').first.click()
+        wait(p,"$('curriculum-semester').options.length===5")
+        p.locator('#curriculum-semester').select_option('4')
         wait(p,"$('curriculum-list').textContent.includes('Завершите изучение')")
+        p.locator('#curriculum-semester').select_option('')
         assert p.locator('#curriculum-list').get_by_role('link',name='Русский язык').count()==0
         assert p.locator('#curriculum-list').get_by_role('link',name='Литература').count()==0
         assert p.locator('#curriculum-list').get_by_role('link',name='Математика').count()==1
@@ -102,9 +105,9 @@ def main():
         wait(p,"$('courses-list').querySelectorAll('button.course-card').length===2")
         assert p.locator('#courses-list article',has_text='Математика').count()==1
         assert 'История России' not in p.locator('#courses-list').inner_text()
-        assert 'Не все семестры' in p.locator('#courses-list').inner_text()
+        assert 'Не все семестры' not in p.locator('#courses-list').inner_text()
         p.locator('.app-header [data-page=home]:visible').first.click()
-        assert p.locator('#home-progress-total-value').inner_text()=='57,5%'
+        assert p.locator('#home-progress-total-value').inner_text()=='15%'
         assert p.locator('#home-progress-explanation').inner_text()=='По доступным данным'
         assert p.locator('#home-progress',has_text='Математика').is_visible()
         assert p.locator('#home-progress a').count()==2
@@ -115,8 +118,9 @@ def main():
         p.wait_for_timeout(150)
         p.evaluate("() => {rows[4].status='completed';rows[4].grade='Хорошо';rows[4].accessible=false;rows[4].url='';planTimes.clear();}")
         p.locator('#courses-list').get_by_role('button',name=re.compile('Основы финансовой')).click()
-        wait(p,"$('message').textContent.includes('не подтверждает доступ')")
-        assert p.locator('#page-courses').is_visible()
+        wait(p,"$('assignment-list').textContent.includes('не подтверждает доступ')")
+        assert p.locator('#page-course').is_visible()
+        p.locator('#course-back').click()
         assert p.evaluate('opens.length===1 && mutations===0')
         # On an explicitly accessible completed course the topics are visible but no attempt can be started.
         p.evaluate("rows[1].accessible=true; rows[1].readOnly=true; rows[1].url='https://sdo.i-spo.ru/course/view.php?id=51&pid=12';planTimes.clear()")
@@ -131,7 +135,7 @@ def main():
         p.evaluate("reply=false;planTimes.clear()")
         p.locator('.app-header [data-page=home]:visible').first.click()
         p.locator('.app-header [data-page=courses]:visible').first.click()
-        wait(p,"$('courses-list').querySelectorAll('button.course-card').length===0")
+        wait(p,"planFailures.has('12') && !$('courses-list').querySelector('button.course-card:not([data-saved-target])')")
         assert 'Лишний курс' not in p.locator('#courses-list').inner_text()
         if args.shots:
             # Separate clean shell: a previous negative access test must not leak its message into screenshots.
@@ -176,7 +180,7 @@ def main():
                 # Fractional CSS pixels may round to one extra pixel on Linux.
                 assert dims['page']<=dims['w']+1 and dims['list']<=dims['client']+1,dims
         assert not errors and not network,(errors,network)
-        print('PASS: real navigation; active/debt and retained completed contributions; lock, stale access, missing/mixed results; 0 network/POST.')
+        print('PASS: real navigation; active/debt only on Home; completed history retained in Courses; lock, stale access, missing/mixed results; 0 network/POST.')
         browser.close()
 
 if __name__=='__main__':

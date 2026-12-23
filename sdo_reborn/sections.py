@@ -12,7 +12,7 @@ from bs4 import BeautifulSoup
 from bs4.element import NavigableString
 
 from .activity_forms import UPLOAD_MODULES, ActivityForms, QuizFinishNotFound
-from .client import SDOError, parse_events, safe_url
+from .client import CourseAccessRevoked, SDOError, parse_events, safe_url
 from .library import LIBRARY_HOST, WebinarLibrary, public_url
 from .platforms import content_cache
 from .activity_forms.quiz_pages import read_other_pages
@@ -362,22 +362,149 @@ class StudentSections:
         self._curriculum[program] = (time.monotonic(), items)
         return items
 
+    def saved_target(self, owner, program, semester, descriptor):
+        """A last-seen row selects a fresh official plan lookup; it never grants a URL."""
+        from .curriculum import CurriculumRows, confirmed_row_key, teacher_profile_id
+        error="Не удалось проверить сохранённую ссылку."
+        if (not owner or self.client.username!=owner or not isinstance(descriptor,dict)
+                or not isinstance(program,str) or not re.fullmatch(r"[1-9][0-9]{0,15}",program)
+                or not isinstance(semester,str) or not re.fullmatch(r"[1-9][0-9]?",semester)):
+            raise SDOError(error)
+        kind=descriptor.get("kind"); title=descriptor.get("title"); cid=descriptor.get("courseId")
+        teacher=descriptor.get("teacher",""); tid=descriptor.get("teacherId")
+        if (kind not in ("course","teacher") or not isinstance(title,str) or not 0<len(title)<=512
+                or not isinstance(cid,str) or cid and not re.fullmatch(r"[1-9][0-9]{0,15}",cid)
+                or kind=="course" and not cid or kind=="teacher" and (not isinstance(teacher,str)
+                    or not 0<len(teacher)<=160 or tid is None and not cid or tid is not None and (
+                        not isinstance(tid,str) or not re.fullmatch(r"[1-9][0-9]{0,15}",tid)))):
+            raise SDOError(error)
+        if not any(row["id"]==program for row in self.programs()):
+            raise SDOError("Учебная программа не найдена в текущей учётной записи.")
+        def scope_of(fresh):
+            state=next((x for x in getattr(fresh,"semesters",[]) if x.get("semester")==semester),None)
+            rows=[r for r in fresh if r.get("semester")==semester and r.get("program")==program and not r.get("stale")]
+            matches=[(i,r) for i,r in enumerate(rows) if r.get("title")==title and (not cid or r.get("course_id")==cid)]
+            matched=matches[0] if len(matches)==1 else None
+            if matched:
+                r=matched[1]
+                if kind=="course":
+                    if r.get("accessible") is not True or r.get("status") not in ("active","overdue","debt"):matched=None
+                else:
+                    actual=teacher_profile_id(r.get("teacher_url",""))
+                    if not actual or r.get("teacher")!=teacher or tid is not None and tid!=actual:matched=None
+            bad=(semester in getattr(fresh,"unsafe_semesters",()) or state and state.get("reason") in
+                 ("scope_mismatch","period_conflict","response_mismatch","account_unconfirmed"))
+            if bad or not state:return None,rows,None,bool(bad)
+            if state["status"]=="partial":
+                if not matched or confirmed_row_key(matched[1]) not in getattr(fresh,"proven_partial",set()):
+                    return state,rows,None,False
+            return state,rows,matched,False
+        fresh=self.client.curriculum(program,only_semester=semester)
+        state,rows,match,unsafe=scope_of(fresh)
+        if not unsafe and (not state or state["status"]=="unavailable" or (state["status"]=="partial" and not match)):
+            # Normal official parser, only this already listed program. Direct client call:
+            # no old plan, offline fallback, enrolled-course lookup, or guessed address.
+            fresh=self.client.curriculum(program)
+            state,rows,match,unsafe=scope_of(fresh)
+        if unsafe or not state or state["status"] not in ("loaded","locked","empty","partial") or (
+                state["status"]=="partial" and not match):
+            raise SDOError("Не удалось подтвердить ссылку на эту дисциплину в вашем учебном плане.")
+        partial=state["status"]=="partial"
+        # A partial response establishes the clicked row only. Never remove other cached rows
+        # or claim this is a complete semester in the local UI/cache.
+        if partial:
+            rows=[match[1]];match=(0,match[1])
+        prior=self._curriculum.get(program)
+        previous=prior[1] if prior else []
+        merged=CurriculumRows([r for r in previous if r.get("semester")!=semester]+rows,
+                              selected=getattr(fresh,"selected",""))
+        old_states=getattr(previous,"semesters",[])
+        merged.complete=bool(not partial and getattr(previous,"complete",False) and any(x["semester"]==semester for x in old_states))
+        merged.semesters=[x for x in old_states if x["semester"]!=semester]+[state]
+        merged.period_contexts=dict(getattr(previous,"period_contexts",{}))
+        merged.period_contexts.pop(semester,None)
+        if semester in getattr(fresh,"period_contexts",{}):
+            merged.period_contexts[semester]=fresh.period_contexts[semester]
+        self._curriculum[program]=(prior[0] if prior and not partial else float("-inf"),merged)
+        out={"items":rows,"semester":state,"selectedSemester":getattr(fresh,"selected",""),"index":-1}
+        if state["status"] not in ("loaded","partial") or not match:return out
+        index,row=match
+        if kind=="course":
+            # Reuse the grant inside THIS locked foreground operation, never from disk or another request.
+            out["topics"]=self._read_granted_course(row,True)
+        else:
+            out["reader"]=self.read("teacher","",row["teacher_url"])
+        out["index"]=index
+        return out
+
+    def _targeted_grant(self, programs, candidate):
+        """None means no unique proven live context: use the existing full-plan check."""
+        contexts=set()
+        previous=[]
+        for program in programs:
+            cached=self._curriculum.get(program["id"])
+            if not cached:continue
+            rows=cached[1]
+            for row in rows:
+                if row.get("accessible") is not True or row.get("stale") or row.get("url")!=candidate:
+                    continue
+                context=getattr(rows,"period_contexts",{}).get(row.get("semester"))
+                if not context:return None
+                contexts.add(context)
+                previous.append(row)
+        if len(contexts)!=1:return None
+        context=contexts.pop()
+        confirmed=False
+        try:
+            # Even an expired *in-memory* hint may select which semester to recheck;
+            # only the freshly authorized and verified scope can grant the course.
+            fresh=self.client.curriculum(context[0],only_context=context)
+            from .curriculum import confirmed_row_key
+            confirmed=getattr(fresh,"period_contexts",{}).get(context[2])==context
+            evidence=getattr(fresh,"proven_partial",())
+            if confirmed or evidence:
+                matches=[row for row in fresh if row.get("semester")==context[2] and
+                         row.get("accessible") is True and not row.get("stale") and row.get("url")==candidate
+                         and (confirmed or confirmed_row_key(row) in evidence)]
+                if matches and len({(r.get("status"),r.get("readOnly")) for r in matches})==1:
+                    for row in previous:row.update(matches[0])
+                    return matches[0]
+        except SDOError:
+            pass
+        self._courses.pop(candidate,None)
+        if confirmed:
+            for row in previous:
+                row.update(accessible=False, readOnly=False, url="", course_id="", stale=True)
+            raise CourseAccessRevoked("Учебный план больше не предлагает перейти в этот предмет.")
+        # An interrupted verification isn't a new denial from the portal. Keep its
+        # routing context for a quick retry but expire any old grant for background reads.
+        cached=self._curriculum.get(context[0])
+        if cached:self._curriculum[context[0]]=(float("-inf"),cached[1])
+        raise SDOError("Не удалось подтвердить доступ к предмету. Попробуйте ещё раз.")
+
     def require_curriculum_course(self, url, *, recheck=False):
         # The enrollment/dashboard roster and client-supplied course IDs are never
         # an authorization source. Only match the *exact* URL the curriculum offered.
         candidate = safe_url(url)
-        for program in self.programs():
+        programs=self.programs()
+        if recheck:
+            verified=self._targeted_grant(programs,candidate)
+            if verified is not None:
+                return verified
+        for program in programs:
             try:
+                # If we already had to fetch the full plan on this call, don't
+                # immediately fetch that same plan a second time for a legacy grant.
+                before=self._curriculum.get(program["id"])
                 rows = self.curriculum(program["id"])
+                newly_loaded=self._curriculum.get(program["id"]) is not before
             except SDOError:
                 continue
             def matches(row):
                 return row.get("accessible") is True and not row.get("stale") and row.get("url") == candidate
             found = next((row for row in rows if matches(row)), None)
             if found:
-                if recheck:
-                    # For a deliberate open, reconfirm before fetching even when a
-                    # previous progress read cached permission inside the TTL.
+                if recheck and not newly_loaded:
                     fresh = self.curriculum(program["id"], refresh=True)
                     found = next((row for row in fresh if matches(row)), None)
                 if found:
@@ -386,13 +513,83 @@ class StudentSections:
 
     def _course_data(self, url, refresh=False, *, opening=False):
         grant = self.require_curriculum_course(url, recheck=opening)
+        return self._read_granted_course(grant,refresh)
+
+    def open_bookmark(self, owner, program, semester, descriptor, snapshot):
+        """Follow only a previously offered bookmark; never crawl the plan to open a page.
+
+        Known denials in the current plan take precedence over a prior presentation.
+        Disk rows are read selections, not live grants or permission to submit work.
+        """
+        from .display_plan_cache import ID, SEMESTER, saved_link
+        from .curriculum import teacher_profile_id
+        error="Ссылка на страницу недоступна."
+        if (owner!=self.client.username or not owner or not isinstance(program,str) or not ID.fullmatch(program)
+                or not isinstance(semester,str) or not SEMESTER.fullmatch(semester) or not isinstance(descriptor,dict)):
+            raise SDOError(error)
+        kind=descriptor.get('kind'); title=descriptor.get('title'); cid=descriptor.get('courseId','')
+        teacher=descriptor.get('teacher',''); tid=descriptor.get('teacherId','')
+        if (kind not in ('course','teacher') or not isinstance(title,str) or not title or len(title)>512
+                or not isinstance(cid,str) or cid and not ID.fullmatch(cid)
+                or kind=='course' and not cid or kind=='teacher' and (not isinstance(tid,str) or not ID.fullmatch(tid)
+                or not isinstance(teacher,str) or not teacher)):
+            raise SDOError(error)
+        current=self._curriculum.get(program)
+        plan=current[1] if current else None
+        state=next((x.get('status') for x in getattr(plan,'semesters',[]) if x.get('semester')==semester),None)
+        if state in ('locked','empty') or semester in getattr(plan,'unsafe_semesters',()):
+            raise CourseAccessRevoked(error)
+        matching=[r for r in (plan or []) if r.get('semester')==semester and r.get('title')==title and not r.get('stale')]
+        row=None
+        if kind=='course':
+            found=[r for r in matching if r.get('course_id')==cid and r.get('accessible') is True
+                   and r.get('status') in ('active','debt','overdue','completed') and saved_link(r.get('url'),kind,cid,program)]
+        else:
+            found=[r for r in matching if r.get('teacher')==teacher and teacher_profile_id(r.get('teacher_url',''))==tid
+                   and saved_link(r.get('teacher_url'),kind,tid,program)]
+        if len(found)==1: row=dict(found[0])
+        elif matching or state=='loaded':
+            # A present but changed/closed row or confirmed missing row is not a cache fallback.
+            raise CourseAccessRevoked(error)
+        cached=row is None
+        if cached:
+            plans=snapshot.get('planPresentation',{}).get('plans',[]) if isinstance(snapshot,dict) else []
+            prior=next((p for p in plans if p.get('program')==program),None)
+            if not prior or any(s.get('semester')==semester and s.get('status') in ('locked','empty') for s in prior.get('semesters',[])):
+                raise SDOError(error)
+            matches=[r for r in prior.get('rows',[]) if r.get('semester')==semester and r.get('title')==title]
+            if kind=='course':
+                matches=[r for r in matches if r.get('courseId')==cid and r.get('status') in ('active','debt','overdue')]
+            else:
+                matches=[r for r in matches if r.get('teacher')==teacher and r.get('teacherId')==tid and (not cid or r.get('courseId')==cid)]
+            if len(matches)!=1:raise SDOError(error)
+            saved=matches[0]
+            identity=cid if kind=='course' else tid
+            field='courseUrl' if kind=='course' else 'teacherUrl'
+            path='/course/view.php' if kind=='course' else '/user/profile.php'
+            # Earlier snapshots recorded only the positively matched numeric ID. Its canonical
+            # public Moodle route is equivalent to following the same saved bookmark.
+            url=saved_link(saved.get(field),kind,identity,program) if field in saved else saved_link('https://sdo.i-spo.ru'+path+'?id='+identity,kind,identity,program)
+            if not url:raise SDOError(error)
+            row={'program':program,'semester':semester,'title':title,'status':saved.get('status'),
+                 'teacher':saved.get('teacher',''),'course_id':saved.get('courseId',''),'accessible':kind=='course'}
+            row['url' if kind=='course' else 'teacher_url']=url
+        result={'items':[row],'semester':{'semester':semester,'status':'loaded'},'index':0,'direct':True,'cached':cached}
+        if kind=='course':
+            # Page reading does not mint a live study-plan grant from a disk bookmark.
+            result['topics']=self._read_granted_course(row,True,confirm_identity=True,cache_result=not cached)
+        else:
+            result['reader']=self.read('teacher','',row['teacher_url'])
+        return result
+
+    def _read_granted_course(self,grant,refresh,*,confirm_identity=False,cache_result=True):
         url = grant["url"]
         readonly = grant.get("readOnly") is True
         cached = self._courses.get(url)
         if not refresh and cached and bool(cached[1].get("readOnly")) == readonly and time.monotonic() - cached[0] < 90:
             return cached[1]
         html = self.client._get(url)
-        items = self.client.topics(url, html)
+        items = self.client.topics(url, html, confirm_identity=True) if confirm_identity else self.client.topics(url, html)
         soup = BeautifulSoup(html, "html.parser")
         lead = soup.select(
             "#region-main .course-content .section-summary .summarytext,"
@@ -407,9 +604,10 @@ class StudentSections:
             overview = [{"tag": "p", "attrs": {}, "children": [node.get_text(" ", strip=True)]} for node in lead]
         data = {"items": items, "overview": overview, "readOnly": readonly,
                 "progress": {"completed": sum(tracked), "total": len(tracked)}}
-        self._courses[url] = (time.monotonic(), data)
-        if len(self._courses) > 50:
-            del self._courses[next(iter(self._courses))]
+        if cache_result:
+            self._courses[url] = (time.monotonic(), data)
+            if len(self._courses) > 50:
+                del self._courses[next(iter(self._courses))]
         return data
 
     def course_progress(self, url, refresh=False):

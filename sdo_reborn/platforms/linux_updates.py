@@ -6,9 +6,13 @@ import hashlib
 import selectors
 import subprocess
 import sys
+import tempfile
+
+import requests
 from pathlib import Path
 
 from .. import release_catalog
+from ..release_transfer import download_verified, TransferError
 from ..diagnostic_log import logger
 from ..update_journal import acknowledge_launch
 from . import native
@@ -33,11 +37,24 @@ def verified_cached(release):
         return False
 
 
-def download_release(release):
+def download_release(release, report=lambda *_: None):
     try:
-        native.run("download-release", _cache_dir(), data=json.dumps(release).encode(), timeout=190)
+        if not release_catalog.valid_cached(release, "0.0.0", "linux"):
+            raise TransferError("Некорректные данные выпуска.")
+        cache = _cache_dir()
+        cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+        target = cache / f"OSEK-Linux-v{release['version']}-x86_64.tar.gz"
+        if target.is_file():
+            report("verify", None, None)
+        if not verified_cached(release):
+            # Private sibling directory: atomic replace only after a full size and
+            # digest check. A failed transfer cannot destroy a verified archive.
+            with tempfile.TemporaryDirectory(dir=cache) as work:
+                partial = Path(work) / "download.part"
+                download_verified(release, partial, "linux", report)
+                partial.replace(target)
         return {"ok": True, **release, "ready": True}
-    except (OSError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, requests.RequestException, TransferError) as error:
         logger.warning("release_download_failed type=%s", type(error).__name__)
         return {**release, "ok": False, "error": "Не удалось скачать или проверить архив. Повторите попытку."}
 

@@ -14,18 +14,21 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import contextmanager
 from functools import wraps
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import webview
 from keyring.errors import PasswordDeleteError
 from PIL import Image
 
-from . import release_catalog
+from . import display_plan_cache, release_catalog
 from .update_journal import UpdateJournal
+from .inbox_sync import InboxSync
+from .session_priority import IDLE_REFRESH, BACKGROUND, STANDARD, NAVIGATION, ACTIVE_WORK, SessionLock, DeferredRead, deferred_result
+from .progress_batch import measure_batch
 from .appearance import read_theme, write_theme
-from .client import SDOClient, SDOError
+from .client import CourseAccessRevoked, SDOClient, SDOError
 from .diagnostic_log import LOG_DIR, log_path, setup_logging
 from .document_check import DocumentError, read_document
 from .document_web import GROUPS, check_online, open_check_link
@@ -79,37 +82,26 @@ def icon_image() -> Image.Image:
     return Image.open(resource_path("assets/icon.png")).convert("RGBA")
 
 
-class SessionLock:
-    """Keep the HTTP session serialized and let foreground work pass queued reads."""
+def _safe_overall_snapshot(value, programs):
+    """Only numeric display metadata may be restored, never links, grades, or access decisions."""
+    if not isinstance(value, dict) or type(value.get("schema")) is not int or value["schema"] != 2:
+        return None
+    ids, pct, exact, stamp = (value.get(k) for k in ("ids", "pct", "exact", "time"))
+    if (not isinstance(ids, list) or not 1 <= len(ids) <= 8192
+            or not all(isinstance(id_, str) and 0 < len(id_) <= 128 for id_ in ids)
+            or len(set(ids)) != len(ids) or not isinstance(programs, list)
+            or set(ids) != {str(p["id"]) for p in programs if isinstance(p, dict) and "id" in p}
+            or type(pct) not in (int, float) or not 0 <= pct <= 100 or type(exact) is not bool
+            or type(stamp) is not int or not 0 < stamp <= int(time.time() * 1000)):
+        return None
+    observed, expected, measured, eligible = (value.get(k) for k in ("observed", "expected", "programs", "eligiblePrograms"))
+    if (not all(type(n) is int and 0 < n <= 2**53-1 for n in (observed, expected, measured, eligible))
+            or not measured <= eligible <= len(ids) or observed < measured or expected < eligible or observed > expected
+            or exact and (observed != expected or measured != eligible)):
+        return None
+    return {"schema": 2, "ids": ids, "pct": pct, "exact": exact, "time": stamp,
+            "observed": observed, "expected": expected, "programs": measured, "eligiblePrograms": eligible}
 
-    def __init__(self):
-        self.condition = threading.Condition()
-        self.owner = None
-        self.depth = 0
-        self.urgent = 0
-
-    @contextmanager
-    def hold(self, priority=False):
-        ident = threading.get_ident()
-        with self.condition:
-            if self.owner != ident:
-                self.urgent += int(priority)
-                try:
-                    self.condition.wait_for(
-                        lambda: self.owner is None and (priority or self.urgent == 0)
-                    )
-                    self.owner = ident
-                finally:
-                    self.urgent -= int(priority)
-            self.depth += 1
-        try:
-            yield
-        finally:
-            with self.condition:
-                self.depth -= 1
-                if not self.depth:
-                    self.owner = None
-                    self.condition.notify_all()
 
 def _protect_inflight(method):
     """Serialize the decision to restart with starting a native foreground operation."""
@@ -133,12 +125,12 @@ class Bridge:
     PUBLIC_METHODS = (
         "quiz_pages", "study_ai", "study_pdf_topics", "study_assignment_doc", "lesson_pdf_page", "study_summary_page", "save_study_summary_pdf",
         "study_ai_settings", "save_study_ai_settings", "manage_study_ai_keys",
-        "bootstrap", "resume", "login", "refresh", "dashboard_panel", "load_home_cache", "save_home_cache", "topics", "course_filter", "curriculum", "start_program", "sign_student_card",
+        "bootstrap", "resume", "login", "refresh", "dashboard_panel", "load_home_cache", "save_home_cache", "topics", "course_filter", "curriculum", "saved_plan_target", "open_saved_link", "start_program", "sign_student_card",
         "programs", "student_section", "course_image", "pdf_page", "log_event",
-        "get_log_path", "conversations", "conversation_messages", "send_message",
+        "get_log_path", "begin_inbox_sync", "conversations", "conversation_messages", "send_message",
         "search_people", "send_to_user", "mark_conversation_read", "mark_notification_read",
         "recordings", "activity_pick", "activity_submit", "app_version", "check_for_update",
-        "logout", "settings", "set_autostart", "set_notification_sounds", "course_progress",
+        "logout", "settings", "set_autostart", "set_notification_sounds", "course_progress", "course_progress_batch",
         "window_command", "refresh_update", "install_update", "update_notice", "acknowledge_update_notice",
         "document_pick", "document_check", "document_check_progress", "document_open_link", "set_appearance",
         "set_meeting_subscription",
@@ -158,11 +150,14 @@ class Bridge:
         self.cached_data = None
         self._activity_files = {}
         self._lock = SessionLock()
+        self.client.before_background_read = self._lock.before_read
+        self.client.pace_background_read = self._lock.pace_read
         self._home_cache_lock = threading.Lock()
         self._tray = None
         self._quitting = False
         self._maximized = False
         self._stop = threading.Event()
+        self._inbox_sync = InboxSync()
         self._frame_ready = threading.Event()
         self._installed_version = resource_path("web/version.txt").read_text(encoding="ascii").strip()
         self._update_platform = "windows" if os.name == "nt" else "linux"
@@ -206,42 +201,70 @@ class Bridge:
         key = hashlib.sha256(username.encode("utf-8")).hexdigest()
         return LOG_DIR / "dashboard-cache" / (key + ".json")
 
-    def load_home_cache(self):
+    # Old URL-indexed progress and live plan objects are replaced by presentation rows.
+    _home_keys = ("programs", "overallProgress", "days", "panels", "profile", "dashboard")
+
+    def _read_home_cache(self, username):
+        # Caller holds the lock; account identity is never accepted from the JS on load.
+        if not username:
+            return {}
+        try:
+            path = self._home_cache_path(username)
+            raw = json.loads(display_plan_cache.read_private(path, 8_000_000))
+            if not isinstance(raw, dict):
+                return {}
+            # Legacy 1.72 files have no owner field or presentation snapshot. Keep their
+            # unrelated dashboard fields, not the obsolete all-disciplines percentage.
+            if "_owner" in raw and raw["_owner"] != path.stem:
+                return {}
+            out = {k:raw[k] for k in self._home_keys if k in raw}
+            if "overallProgress" in out:
+                out["overallProgress"] = _safe_overall_snapshot(out["overallProgress"],out.get("programs"))
+            if raw.get("_owner") == path.stem:
+                view=display_plan_cache.presentation(raw.get("planPresentation"),out.get("programs"))
+                if view:out["planPresentation"]=view
+            return out
+        except (OSError, ValueError, RecursionError, TypeError):
+            return {}
+
+    def load_home_cache(self, expected_username=None):
         with self._home_cache_lock:
             username = self.client.username
-            if not username:
-                return {}
-            try:
-                path = self._home_cache_path(username)
-                if path.stat().st_size <= 8_000_000:
-                    data = json.loads(path.read_text(encoding="utf-8"))
-                    if isinstance(data, dict):
-                        return data
-            except (OSError, ValueError):
-                pass
-            return {}
+            if expected_username is not None and expected_username != username:
+                return {}  # A late renderer callback from a superseded login.
+            return self._read_home_cache(username)
 
     def save_home_cache(self, username, data):
         with self._home_cache_lock:
             if not self.client.username or username != self.client.username or not isinstance(data, dict):
                 return
-            keys = ("programs", "plans", "progress", "days", "panels", "profile", "dashboard")
-            snapshot = {key: data[key] for key in keys if key in data}
+            prior=self._read_home_cache(username)
+            snapshot={k:prior[k] for k in self._home_keys if k in prior}
+            snapshot.update({k:data[k] for k in self._home_keys if k in data})
+            if "overallProgress" in snapshot:
+                programs=snapshot.get("programs")
+                # Explicit null clears a superseded metric. Omission during a partial
+                # refresh retains the last valid schema-2 measurement for this roster.
+                snapshot["overallProgress"] = _safe_overall_snapshot(snapshot["overallProgress"],programs)
+            view=display_plan_cache.presentation(data.get("planPresentation"),snapshot.get("programs"),prior.get("planPresentation"))
+            if view:snapshot["planPresentation"]=view
             panels = snapshot.get("panels")
             if isinstance(panels, dict):
                 snapshot["panels"] = {key: panels[key] for key in ("calendar", "deadlines") if key in panels}
-            text = json.dumps(snapshot, ensure_ascii=False)
-            if len(text.encode("utf-8")) > 8_000_000:
-                return
             path = self._home_cache_path(username)
+            snapshot["_owner"]=path.stem
             temp = None
             try:
-                path.parent.mkdir(parents=True, exist_ok=True)
+                text = json.dumps(snapshot, ensure_ascii=False,allow_nan=False)
+                if len(text.encode("utf-8")) > 8_000_000:
+                    return
+                display_plan_cache.private_parent(path.parent,create=True)
                 with tempfile.NamedTemporaryFile(dir=path.parent, encoding="utf-8", mode="w", delete=False) as handle:
                     temp = Path(handle.name)
+                    if os.name=="posix":os.fchmod(handle.fileno(),0o600)
                     handle.write(text)
                 temp.replace(path)
-            except OSError:
+            except (OSError,ValueError,TypeError,RecursionError):
                 logger.warning("home_cache_write_failed")
             finally:
                 if temp:
@@ -331,7 +354,7 @@ class Bridge:
     def check_for_update(self):
         status = self._release_status
         return {"supported": self._update_supported, "checked": self._first_check_done,
-                **{k: status[k] for k in ("version", "ready", "working", "error") if k in status}}
+                **{k: status[k] for k in ("version", "ready", "working", "error", "phase", "received", "total") if k in status}}
 
     def refresh_update(self, background=False):
         if not self._update_supported or not self._release_check_lock.acquire(blocking=False):
@@ -340,9 +363,8 @@ class Bridge:
             if self._restarting:
                 return self.check_for_update()
             prior_status = self._release_status
-            self._release_status = {"working": True}
-            if prior_status.get("ready"):
-                self._release_status["version"] = prior_status["version"]
+            self._release_status = {"working": True, **({"version": prior_status["version"], "phase": "prepare"}
+                                                        if prior_status.get("ready") else {})}
             logger.info("update_check_start background=%d", bool(background))
             result = check_release(self._installed_version)
             self._first_check_done = True
@@ -360,9 +382,15 @@ class Bridge:
                 # at install time. An online withdrawal is not an offline failure.
                 result = {**previous, "ok": True, "ready": True}
             elif result.get("version") and release_catalog.version(result["version"]) > release_catalog.version(self._installed_version):
-                self._release_status = {"working": True, "version": result["version"]}
+                target = result["version"]
+                def publish_progress(phase, received, total):
+                    # Swap a complete immutable snapshot; the WebView may poll
+                    # from a second thread while this worker is writing bytes.
+                    self._release_status = {"working": True, "version": target, "phase": phase,
+                                            "received": received, "total": total}
+                publish_progress("prepare", None, None)
                 logger.info("update_download_start")
-                result = download_release(result)
+                result = download_release(result, publish_progress)
                 if result.get("ready"):
                     self._update_journal.save_ready(self._installed_version, result)
             if background and result.get("ready") and prior_status.get("version") == result.get("version"):
@@ -424,7 +452,7 @@ class Bridge:
             password = credential_store.get_password(SERVICE, username) if username else None
             if not username or not password:
                 return {"ok": False, "error": "Сохранённый вход не найден"}
-            with self._lock.hold():
+            with self._lock.hold(ACTIVE_WORK):
                 self.client.login(username, password)
                 cached = self.load_home_cache().get("dashboard")
                 data = cached if isinstance(cached, dict) and isinstance(cached.get("courses"), list) else self.client.dashboard()
@@ -441,7 +469,8 @@ class Bridge:
     def login(self, username: str, password: str):
         logger.info("auth_login_start")
         try:
-            with self._lock.hold():
+            with self._lock.hold(ACTIVE_WORK):
+                self._inbox_sync.reset()
                 self.client.login(username, password)
                 self.files = StudentFiles(self.client)
                 self.student_sections = StudentSections(self.client, self.files)
@@ -463,17 +492,29 @@ class Bridge:
     def refresh(self):
         logger.info("data_refresh_start")
         try:
-            with self._lock.hold():
+            account = (self.client, self.client.username)
+            with self._lock.hold(STANDARD, interruptible=True):
+                if account != (self.client, self.client.username):
+                    raise SDOError("Учётная запись изменилась")
                 self.cached_data = self.client.dashboard()
                 logger.info("data_refresh_success")
                 return {"ok": True, "data": self.cached_data}
+        except DeferredRead:
+            return deferred_result()
         except SDOError as error:
             logger.warning("data_refresh_failed type=SDOError")
             return {"ok": False, "error": str(error)}
 
-    def dashboard_panel(self, panel):
-        with self._lock.hold():
-            return self._section_operation("dashboard_panel", self.client.dashboard_panel, panel)
+    def dashboard_panel(self, panel, background=False):
+        if panel in ("notifications", "calendar"):
+            result = self._inbox_read(panel, background is True)
+            if result["ok"] and panel == "notifications":
+                snapshot = result["data"]
+                return {"ok": True, "data": {"notifications": snapshot["items"], "unread_notifications": snapshot["unread"]}}
+            return result
+        return self._section_operation("dashboard_panel", self.client.dashboard_panel, panel,
+                                       priority=STANDARD if background is True else NAVIGATION,
+                                       interruptible=background is True)
 
     def course_filter(self, course_id, enabled=None):
         with self._home_cache_lock:
@@ -493,15 +534,18 @@ class Bridge:
                 return None
 
     def topics(self, course_url: str):
-        return self._section_operation("course", self.student_sections.course, course_url, priority=True)
+        return self._section_operation("course", self.student_sections.course, course_url, priority=NAVIGATION)
+
+    def course_progress_batch(self, items):
+        return measure_batch(self, items)
 
     def course_progress(self, course_url: str, refresh=False):
-        return self._section_operation("course_progress", self.student_sections.course_progress, course_url, refresh)
+        return self._section_operation("course_progress", self.student_sections.course_progress, course_url, refresh, interruptible=True)
 
     @_protect_inflight
     def start_program(self, program):
         try:
-            with self._lock.hold():
+            with self._lock.hold(ACTIVE_WORK):
                 self.student_sections.start_program(program)
             return {"ok": True}
         except SDOError as error:
@@ -509,13 +553,27 @@ class Bridge:
 
     @_protect_inflight
     def sign_student_card(self, program):
-        with self._lock.hold(priority=True):
+        with self._lock.hold(ACTIVE_WORK):
             return self._section_operation("sign_student_card", self.student_sections.sign_student_card,
-                                           program, priority=True)
+                                           program, priority=ACTIVE_WORK)
 
-    def curriculum(self, program=""):
+    def saved_plan_target(self, owner, program, semester, descriptor):
+        return self._section_operation("saved_plan_target", self.student_sections.saved_target,
+                                       owner, program, semester, descriptor, priority=NAVIGATION)
+
+    def open_saved_link(self, owner, program, semester, descriptor):
+        def follow():
+            if owner != self.client.username:
+                raise SDOError("Учётная запись изменилась")
+            return self.student_sections.open_bookmark(owner,program,semester,descriptor,self.load_home_cache(owner))
+        return self._section_operation("open_saved_link",follow,priority=NAVIGATION)
+
+    def curriculum(self, program="", refresh=False):
         try:
-            with self._lock.hold():
+            account = (self.client, self.client.username)
+            with self._lock.hold(IDLE_REFRESH, interruptible=True):
+                if account != (self.client, self.client.username):
+                    raise SDOError("Учётная запись изменилась")
                 programs = self.student_sections.programs()
                 if not programs:
                     raise SDOError("СДО не показала учебные программы")
@@ -523,33 +581,46 @@ class Bridge:
                     program = next((item["id"] for item in programs if item["active"]), programs[0]["id"])
                 if not any(item["id"] == program for item in programs):
                     raise SDOError("Учебная программа не найдена в текущей учётной записи")
-                items = self.student_sections.curriculum(program)
+                items = (self.student_sections.curriculum(program, refresh=True) if refresh is True
+                         else self.student_sections.curriculum(program))
                 logger.info("curriculum_loaded count=%d", len(items))
                 return {"ok": True, "items": list(items), "complete": getattr(items, "complete", False),
                         "semesters": getattr(items, "semesters", []), "selectedSemester": getattr(items, "selected", ""),
                         "diagnostics": getattr(items, "diagnostics", {})}
+        except DeferredRead:
+            return deferred_result()
         except SDOError as error:
             logger.warning("curriculum_failed type=SDOError")
             return {"ok": False, "error": str(error)}
 
     def programs(self):
-        return self._section_operation("programs", self.student_sections.programs)
+        return self._section_operation("programs", self.student_sections.programs, priority=IDLE_REFRESH, interruptible=True)
 
-    def student_section(self, section, program="", material_url="", foreground=False):
+    def student_section(self, section, program="", material_url="", foreground=False, activity=False):
         section_name = section if section in {
             "documents", "schedule", "grades", "official", "webinars", "news",
             "profile", "material", "event", "calendar_day", "recording", "teacher",
         } else "unknown"
+        try:
+            kind = urlsplit(material_url).path.split("/")[:3] if section == "material" and isinstance(material_url, str) else []
+        except ValueError:
+            kind = []  # Normal URL validation remains in the content reader.
+        active = section == "material" and (activity is True or len(kind) == 3 and kind[1] == "mod"
+                                            and kind[2] in {"quiz", "assign", "assignauto", "assignpractice"})
+        priority = (ACTIVE_WORK if active else NAVIGATION if foreground is True else
+                    BACKGROUND if section == "calendar_day" else STANDARD if section == "profile" else NAVIGATION)
         return self._section_operation(
             section_name, self.student_sections.read, section, program, material_url, section == "material",
-            priority=foreground is True and section == "material",
+            priority=priority, interruptible=priority < NAVIGATION,
         )
 
-    def course_image(self, url):
-        return self._section_operation("image", self.files.image, url)
+    def course_image(self, url, decorative=False):
+        return self._section_operation("image", self.files.image, url,
+                                       priority=IDLE_REFRESH if decorative is True else NAVIGATION,
+                                       interruptible=decorative is True)
 
     def set_meeting_subscription(self, identity, subscribed):
-        return self._section_operation("meeting_subscription", self.student_sections.set_meeting_subscription, identity, subscribed)
+        return self._section_operation("meeting_subscription", self.student_sections.set_meeting_subscription, identity, subscribed, priority=NAVIGATION)
 
     def _study_keys(self):
         empty = {"active": "", "profiles": {}}
@@ -633,7 +704,7 @@ class Bridge:
 
     @_protect_inflight
     def quiz_pages(self, token):
-        return self._section_operation("quiz_pages", self.student_sections.quiz_pages, token, priority=True)
+        return self._section_operation("quiz_pages", self.student_sections.quiz_pages, token, priority=ACTIVE_WORK)
 
     @_protect_inflight
     def study_ai(self, scope, payload, cached_only=False):
@@ -658,7 +729,7 @@ class Bridge:
                 raise AIError("Некорректные ссылки на материалы подтем.")
 
             def load(url):
-                with self._lock.hold(False):
+                with self._lock.hold(NAVIGATION):
                     if self.client.username != username:
                         raise AIError("Учётная запись изменилась. Откройте материал заново.")
                     return self.student_sections.lesson_pdf(url)
@@ -677,7 +748,7 @@ class Bridge:
         def page():
             return render_pdf_page(self.student_sections.lesson_pdf(url), index)
 
-        return self._section_operation("lesson_pdf", page, priority=True)
+        return self._section_operation("lesson_pdf", page, priority=NAVIGATION)
 
     # Черновик Word: загрузка PDF, запрос Gemini и проверка данных перед записью.
     @_protect_inflight
@@ -702,7 +773,7 @@ class Bridge:
                 raise AIError("Укажите дисциплину, номер темы, учебный материал и задания.")
             fields = ("name", "group", "specialty")
             cache = content_cache.entry(username, "profile", "assignment")
-            with self._lock.hold(priority=True):
+            with self._lock.hold(priority=ACTIVE_WORK):
                 if self.client.username != username:
                     raise AIError("Учётная запись изменилась.")
                 if profile is not None:
@@ -849,7 +920,7 @@ class Bridge:
         from .documents import render_pdf_page
         try:
             pdf = self._summary_pdf_bytes(title, url)
-            with self._lock.hold(False):
+            with self._lock.hold(NAVIGATION):
                 return {"ok": True, "data": render_pdf_page(pdf, index)}
         except Exception as error:
             logger.exception("study_summary_render_failed type=%s", type(error).__name__)
@@ -872,10 +943,10 @@ class Bridge:
             return {"ok": False, "error": "Не удалось сохранить PDF-конспект."}
 
     def pdf_page(self, url, index):
-        return self._section_operation("pdf", self.files.pdf_page, url, index)
+        return self._section_operation("pdf", self.files.pdf_page, url, index, priority=NAVIGATION)
 
     def recordings(self, page, title):
-        return self._section_operation("recordings", self.student_sections.recordings, page, title)
+        return self._section_operation("recordings", self.student_sections.recordings, page, title, priority=NAVIGATION)
 
     @_protect_inflight
     def activity_pick(self, token):
@@ -885,7 +956,7 @@ class Bridge:
             result = self.window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=limit != 1)
             if not result:
                 return {"ok": True, "names": None}
-            with self._lock.hold():
+            with self._lock.hold(ACTIVE_WORK):
                 if section is not self.student_sections:
                     raise SDOError("Учётная запись изменилась")
                 section.validate_activity_attachments(token, len(result), result)
@@ -953,18 +1024,21 @@ class Bridge:
 
     @_protect_inflight
     def activity_submit(self, token, button, values, include_files):
-        with self._lock.hold(priority=True):
+        with self._lock.hold(ACTIVE_WORK):
             selected = self._activity_files.pop(token, ())
             return self._section_operation(
                 "activity_submit", self.student_sections.submit_activity, token, button, values,
                 selected if include_files else (),
             )
 
-    def _section_operation(self, name, operation, *arguments, priority=False):
+    def _section_operation(self, name, operation, *arguments, priority=STANDARD, interruptible=None):
         started = time.monotonic()
         logger.info("section_start section=%s", name)
         try:
-            with self._lock.hold(priority):
+            account = (self.client, self.client.username)
+            with self._lock.hold(priority, interruptible=interruptible):
+                if account != (self.client, self.client.username):
+                    raise SDOError("Учётная запись изменилась")
                 waited = time.monotonic() - started
                 if waited >= .25:
                     logger.info("section_wait section=%s ms=%d", name, waited * 1000)
@@ -973,11 +1047,18 @@ class Bridge:
                 data = operation(*arguments)
             logger.info("section_loaded section=%s ms=%d", name, (time.monotonic() - started) * 1000)
             return {"ok": True, "data": data}
+        except DeferredRead:
+            return deferred_result()
         except SDOError as error:
             logger.warning("section_failed section=%s ms=%d", name, (time.monotonic() - started) * 1000, exc_info=True)
+            if isinstance(error,CourseAccessRevoked):
+                return {"ok": False, "denied": True, "error": str(error)}
             return {"ok": False, "error": str(error)}
         except Exception as error:
-            logger.exception("section_failed section=%s type=%s", name, type(error).__name__)
+            if name in {"conversation", "send_message", "direct_message", "people_search"}:
+                logger.warning("section_failed section=%s type=%s", name, type(error).__name__)
+            else:
+                logger.exception("section_failed section=%s type=%s", name, type(error).__name__)
             return {"ok": False, "error": "Не удалось прочитать ответ СДО"}
 
     def log_event(self, kind: str, detail: str = ""):
@@ -1005,49 +1086,75 @@ class Bridge:
             logger.warning("ui_frame_timeout seconds=30 shown=%d loaded=%d",
                            self.window.events.shown.is_set(), self.window.events.loaded.is_set())
 
-    def conversations(self):
+    def _inbox_account(self):
+        return self.client, self.client.username, self.student_sections
+
+    def begin_inbox_sync(self, owner):
+        # JS calls this only after the receiving account's UI is ready. Merely
+        # arm the timer here: the caller never waits for the session or the SDO.
+        account = self._inbox_account()
+        if not owner or owner != account[1] or self._stop.is_set():
+            return {"ok": False}
+        self._inbox_sync.begin(account)
+        return {"ok": True}
+
+    def _inbox_read(self, kind, background, account=None, *, periodic=False):
+        account = self._inbox_account() if account is None else account
+        since = self._inbox_sync.now() - (3 if periodic else 0)
+        changed = False
         try:
-            with self._lock.hold():
-                rows = self.client.conversations()
-            logger.info("messages_list_loaded count=%d", len(rows))
-            return {"ok": True, "items": rows}
+            with self._lock.hold(BACKGROUND if background else NAVIGATION, interruptible=background):
+                if not account[1] or account != self._inbox_account():
+                    raise SDOError("Учётная запись изменилась")
+                data = self._inbox_sync.recent(account, kind, since)
+                if data is None:
+                    self._lock.before_read()
+                    if kind == "messages":
+                        data = self.client.conversations()
+                    elif kind == "calendar":
+                        data = self.client.dashboard_panel("calendar")
+                    else:
+                        # A persisted dashboard is display-only, not an authenticated
+                        # page or a current notification cursor.
+                        data = self.client.notification_snapshot(self.client._get("/my/"))
+                    changed = self._inbox_sync.observe(account, kind, data)
+            if periodic and changed and not self._quitting and account == self._inbox_account():
+                if kind == "messages":
+                    self._notify("Есть новые сообщения в СДО", "message")
+                elif kind == "notifications":
+                    self._notify("Есть новые уведомления в СДО", "notification")
+            return {"ok": True, "data": data}
+        except DeferredRead:
+            return deferred_result()
         except Exception as error:
-            logger.exception("messages_list_failed type=%s", type(error).__name__)
-            return {"ok": False, "error": str(error) if isinstance(error, SDOError) else "Не удалось загрузить сообщения"}
+            logger.warning("inbox_read_failed kind=%s type=%s", kind, type(error).__name__)
+            return {"ok": False, "error": str(error) if isinstance(error, SDOError) else "Не удалось получить данные СДО"}
+
+    def conversations(self, background=False):
+        result = self._inbox_read("messages", background is True)
+        return {"ok": True, "items": result["data"]} if result["ok"] else result
 
     def search_people(self, query):
-        return self._section_operation("people_search", self.client.search_people, query)
+        return self._section_operation("people_search", self.client.search_people, query, priority=NAVIGATION)
 
     @_protect_inflight
     def send_to_user(self, user_id, body):
-        return self._section_operation("direct_message", self.client.send_to_user, user_id, body)
+        return self._section_operation("direct_message", self.client.send_to_user, user_id, body, priority=NAVIGATION)
 
     def mark_conversation_read(self, conversation_id):
-        return self._section_operation("conversation_read", self.client.mark_conversation_read, conversation_id)
+        return self._section_operation("conversation_read", self.client.mark_conversation_read, conversation_id, priority=NAVIGATION)
 
     def mark_notification_read(self, notification_id):
-        return self._section_operation("notification_read", self.client.mark_notification_read, notification_id)
+        return self._section_operation("notification_read", self.client.mark_notification_read, notification_id, priority=NAVIGATION)
 
     def conversation_messages(self, conversation_id: int):
-        try:
-            with self._lock.hold():
-                rows = self.client.conversation_messages(conversation_id)
-            logger.info("messages_thread_loaded count=%d", len(rows))
-            return {"ok": True, "items": rows}
-        except Exception as error:
-            logger.exception("messages_thread_failed type=%s", type(error).__name__)
-            return {"ok": False, "error": str(error) if isinstance(error, SDOError) else "Не удалось загрузить переписку"}
+        result = self._section_operation("conversation", self.client.conversation_messages, conversation_id, priority=NAVIGATION)
+        return {"ok": True, "items": result["data"]} if result["ok"] else result
 
     @_protect_inflight
     def send_message(self, conversation_id: int, text: str):
-        try:
-            with self._lock.hold():
-                self.client.send_message(conversation_id, text)
-            logger.info("message_sent")
-            return {"ok": True}
-        except Exception as error:
-            logger.exception("message_send_failed type=%s", type(error).__name__)
-            return {"ok": False, "error": str(error) if isinstance(error, SDOError) else "Не удалось отправить сообщение"}
+        result = self._section_operation("send_message", self.client.send_message, conversation_id, text, priority=NAVIGATION)
+        return {"ok": True} if result["ok"] else result
 
     def logout(self):
         logger.info("auth_logout")
@@ -1058,10 +1165,13 @@ class Bridge:
                 credential_store.delete_password(SERVICE, "__last_user__")
             except PasswordDeleteError:
                 logger.info("auth_logout_saved_entry_absent")
-        with self._lock.hold(priority=True), self._home_cache_lock:
+        with self._lock.hold(ACTIVE_WORK), self._home_cache_lock:
+            self._inbox_sync.reset()
             cache_owner = self.client.username or username
             self.client.close()
             self.client = SDOClient()
+            self.client.before_background_read = self._lock.before_read
+            self.client.pace_background_read = self._lock.pace_read
             if cache_owner:
                 try:
                     self._home_cache_path(cache_owner).unlink(missing_ok=True)
@@ -1144,6 +1254,7 @@ class Bridge:
     def _quit(self):
         self._quitting = True
         self._stop.set()
+        self._inbox_sync.reset()
         try:
             self.client.close()
         finally:
@@ -1210,50 +1321,23 @@ class Bridge:
         return delivered
 
     def _publish_inbox(self, account, kind, data):
-        if not self._quitting and account == (self.client, self.client.username):
+        if not self._quitting and account == self._inbox_account():
             payload = json.dumps([account[1], kind, data])
             self.window.evaluate_js(f"window.refreshInbox?.(...{payload})")
 
     def _background(self):
-        previous_notifications = None
-        previous_unread = None
-        previous_account = None
-        while not self._stop.wait(120):
-            account = None
+        while job := self._inbox_sync.next(self._stop):
+            account, kind = job
             try:
-                with self._lock.hold():
-                    if not self.client.username:
-                        previous_account = None
-                        continue
-                    account = (self.client, self.client.username)
-                    if account != previous_account:
-                        previous_notifications = previous_unread = None
-                        previous_account = account
-                    items = self.client.notification_snapshot(self.client._get("/my/"))
-                current = {item.get("id") or (item.get("title"), item.get("time"))
-                           for item in items["items"] if not item.get("read")}
-                if previous_notifications is not None and current - previous_notifications:
-                    self._notify("Есть новые уведомления в СДО", "notification")
-                previous_notifications = current
-                self._publish_inbox(account, "notifications", items)
+                result = self._inbox_read(kind, True, account, periodic=True)
+                if result.get("deferred"):
+                    self._inbox_sync.defer(account, kind)
+                else:
+                    self._inbox_sync.completed(account, kind)
+                    if result["ok"]:
+                        self._publish_inbox(account, kind, result["data"])
             except Exception as error:
-                logger.exception("notification_poll_failed type=%s", type(error).__name__)
-                if account is None:
-                    continue
-            try:
-                with self._lock.hold():
-                    if account != (self.client, self.client.username):
-                        continue
-                    conversations = self.client.conversations()
-                current_unread = {row["id"]: int(row.get("unread") or 0) for row in conversations}
-                if previous_unread is not None and any(
-                    count > previous_unread.get(key, 0) for key, count in current_unread.items()
-                ):
-                    self._notify("Есть новые сообщения в СДО", "message")
-                previous_unread = current_unread
-                self._publish_inbox(account, "messages", conversations)
-            except Exception as error:
-                logger.exception("message_poll_failed type=%s", type(error).__name__)
+                logger.warning("inbox_poll_failed kind=%s type=%s", kind, type(error).__name__)
 
 
 def main():

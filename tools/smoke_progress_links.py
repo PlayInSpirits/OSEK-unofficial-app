@@ -23,7 +23,7 @@ def main():
         p.on('pageerror',lambda e:page_errors.append(str(e)))
         p.goto((ROOT/'web/index.html').as_uri())
         p.evaluate("window.dispatchEvent(new Event('pywebviewready'))")
-        wait(p,"$('home-progress-total-value').textContent==='50%'")
+        wait(p,"$('home-progress-total-value').textContent==='25%'")
         home=p.locator('#home-progress')
         plan=p.locator('#home-plan')
         title='История России'
@@ -56,25 +56,21 @@ def main():
               semesters:[{semester:'3',state:'partial',source:'page',reason:'unsupported_content',privateValue:'sensitive'}],
               account:'sensitive',url:'https://example.invalid/sensitive'}}); }""")
         home.get_by_role('link',name=title).click()
-        wait(p,"$('message').textContent.includes('не подтверждает доступ')")
+        wait(p,"$('assignment-list').textContent.includes('не подтверждает доступ')")
+        p.locator('#course-back').click()
+        wait(p,"!!overallSnapshot && !progressLoading")
         assert p.locator('#page-home').is_visible() and p.evaluate('opens.length')==2
         assert home.get_by_role('link',name=title).count()==0 and plan.get_by_role('link',name=title).count()==0
         assert home.get_by_text(title,exact=True).is_visible()
         assert p.locator('#home-progress-explanation').inner_text()=='По доступным данным'
-        assert p.locator('#home-progress-total-value').inner_text()=='50%'
-        assert p.locator('#home-progress-total').get_attribute('aria-valuenow')=='50'
+        assert p.locator('#home-progress-total-value').inner_text()=='16,7%'
+        assert p.locator('#home-progress-total').get_attribute('aria-valuenow')=='16.7'
         # The partial screen shot represents a fresh, successful partial response, not a user hitting a stale link.
         p.evaluate("showMessage('')")
         shot('02-ОСЭК-Неполный-план')
         p.locator('.app-header [data-page=courses]:visible').first.click()
-        copy=p.locator('#courses-list').get_by_role('button',name='Скопировать диагностику семестров')
-        # Native clipboard is never accessed in the regression. Exercise both success and no-permission paths.
-        p.evaluate("Object.defineProperty(navigator,'clipboard',{value:{writeText:async t=>window.testCopy=t},configurable:true})")
-        copy.click();assert 'без' not in p.locator('.plan-diagnostic [role=status]').inner_text().lower()
-        assert p.evaluate("JSON.parse(testCopy).semesters[0].reason==='unsupported_content' && !testCopy.includes('sensitive')")
-        assert p.evaluate("JSON.parse(testCopy).controlKinds") == ['nativeSelect','customHandler']
-        p.evaluate("() => {navigator.clipboard.writeText=async()=>{throw Error('offline test')};}")
-        copy.click();assert p.locator('.plan-diagnostic textarea').input_value()==p.evaluate('testCopy')
+        assert p.locator('#courses-list').get_by_role('button',name='Скопировать диагностику семестров').count()==0
+        assert 'sensitive' not in p.locator('#courses-list').inner_text()
         # Same public UI in another fresh session: no measurements vs a legitimately recorded zero.
         p.close(); p=ctx.new_page()
         p.on('pageerror',lambda e:page_errors.append(str(e)))
@@ -89,17 +85,17 @@ def main():
         p.evaluate("() => {const course=homePlanCache.get('12')[0]; saveProgress(course.url,{completed:0,total:5});}")
         assert bar.is_visible() and bar.get_attribute('aria-valuenow')=='0' and p.locator('#home-progress-total-value').inner_text()=='0%'
         assert p.locator('#home-progress-explanation').inner_text()=='По доступным данным'
-        # Expired/failed activity reads and stale passing grades cannot turn a neutral track into 100% or 0%.
+        # Expiry/failure must not evict the last snapshot or use a stale passing grade as a new result.
         p.evaluate("""() => {const rows=homePlanCache.get('12'), key=courseKey(rows[0].url);
           rows.push({title:'Старый зачёт',semester:'1',program:'12',status:'completed',stale:true});
-          courseFailures.set(key,Date.now());paintOverallProgress();}""")
-        assert bar.get_attribute('aria-valuenow') is None and bar.is_visible()
-        p.evaluate("""() => {const key=courseKey(homePlanCache.get('12')[0].url); courseFailures.clear();
-          progressCache.get(key).time=Date.now()-progressFreshMs-1;paintOverallProgress();}""")
-        assert bar.get_attribute('aria-valuenow') is None
+          courseFailures.set(key,Date.now());queueProgress();}""")
+        assert bar.get_attribute('aria-valuenow')=='0' and bar.is_visible()
+        assert 'не все данные обновились' in p.locator('#home-progress-explanation').inner_text()
         p.evaluate("""() => {const key=courseKey(homePlanCache.get('12')[0].url);
-          progressCache.get(key).time=Date.now(); planFailures.set('12',Date.now());paintOverallProgress();}""")
-        assert bar.get_attribute('aria-valuenow') is None
+          progressCache.get(key).time=Date.now()-progressFreshMs-1;paintOverallProgress();}""")
+        assert bar.get_attribute('aria-valuenow')=='0'
+        p.evaluate("""() => {planFailures.set('12',Date.now());queueProgress();}""")
+        assert bar.get_attribute('aria-valuenow')=='0' and 'не все данные обновились' in p.locator('#home-progress-explanation').inner_text()
         assert p.evaluate('mutations===0') and not page_errors and not external,(page_errors,external)
         browser.close()
         print('PASS 1.68: two actual links / same exact SDO course, themed parity (4), keyboard & return to home, expired and denied access, incomplete aggregate, redacted local diagnostics.')

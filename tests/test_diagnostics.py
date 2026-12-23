@@ -219,6 +219,7 @@ class DiagnosticsTests(unittest.TestCase):
     def test_message_errors_preserve_safe_responses_and_allow_retry(self):
         with TemporaryDirectory() as directory, patch.object(app, "LOG_DIR", Path(directory)):
             bridge = app.Bridge()
+            bridge.client.username = "test-student"  # reads require a current signed-in owner
             self.addCleanup(bridge.client.close)
             with patch.object(app, "logger") as logger:
                 cases = (
@@ -235,7 +236,8 @@ class DiagnosticsTests(unittest.TestCase):
                         self.assertNotIn("private-token", result["error"])
                         self.assertTrue(operation(*arguments)["ok"])
                         call.assert_called_with(*expected)
-                self.assertEqual(logger.exception.call_count, 3)
+                self.assertEqual(logger.warning.call_count, 3)
+                self.assertNotIn("private-token", str(logger.method_calls))
 
     def test_autostart_uses_launcher_for_py2exe_and_current_binary_otherwise(self):
         cases = (
