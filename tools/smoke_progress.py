@@ -28,7 +28,7 @@ with sync_playwright() as pw:
  p.wait_for_function("document.querySelectorAll('#home-progress .progress-row').length===4 && document.querySelectorAll('#home-progress .progress-value')[3]?.textContent==='100%'")
  assert p.locator('#course-list, #courses-list').inner_text().count('Лишний')==0
  assert p.locator('#home-progress').get_by_text('Лишний').count()==0
- assert p.locator('#home-progress a, #home-progress button').count()==0
+ assert p.locator('#home-progress a.progress-course-name').count()==4
  assert p.evaluate("!progressCalls.some(u=>u===fixture.url(99))")
  assert p.locator('#home-progress .progress-value').all_text_contents()==['0%','80%','20%','100%']
  meter=p.locator('#home-progress-total')
@@ -54,5 +54,5 @@ with sync_playwright() as pw:
  assert p.locator('#home-progress .progress-course-name').all_text_contents()[-1]=='Первый'
  assert meter.get_attribute('aria-valuenow')=='75'
  assert failed==[], failed
- print('PASS: web entry, selected curriculum only and no links; Courses tab excludes enrolments outside the curriculum')
+ print('PASS: web entry, selected curriculum links; Courses tab excludes enrolments outside the curriculum')
  b.close()

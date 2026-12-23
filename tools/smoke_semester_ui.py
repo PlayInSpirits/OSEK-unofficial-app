@@ -104,9 +104,11 @@ def main():
         assert 'История России' not in p.locator('#courses-list').inner_text()
         assert 'Не все семестры' in p.locator('#courses-list').inner_text()
         p.locator('.app-header [data-page=home]:visible').first.click()
-        assert p.locator('#home-progress-total-value').inner_text()=='—'
+        assert p.locator('#home-progress-total-value').inner_text()=='57,5%'
+        assert p.locator('#home-progress-explanation').inner_text()=='По доступным данным'
         assert p.locator('#home-progress',has_text='Математика').is_visible()
-        assert p.locator('#home-progress a').count()==0
+        assert p.locator('#home-progress a').count()==2
+        assert p.locator('#home-progress').get_by_role('link',name='Математика').count()==0
         # A visible card older than freshness interval must revalidate before opening it.
         p.locator('.app-header [data-page=courses]:visible').first.click()
         wait(p,"$('courses-list').querySelectorAll('button.course-card').length===2")
@@ -154,12 +156,12 @@ def main():
             p.evaluate("window.dispatchEvent(new Event('pywebviewready'))")
             wait(p,"homePlanCache.get('12')?.length===20 && $('home-progress-total').hasAttribute('aria-valuenow')")
             assert p.locator('#message').is_hidden()
-            p.locator('#app-version').evaluate("e=>e.textContent='v1.67'")
+            p.locator('#app-version').evaluate('(e,v)=>e.textContent=v', 'v'+version)
             shot('05-ОСЭК-Главная-демо')
             p.locator('.app-header [data-page=courses]:visible').first.click()
             assert p.locator('#course-semester').input_value()==''
             shot('04-ОСЭК-Актуальные-и-долги-демо')
-            p.locator('#app-version').evaluate("e=>e.textContent='v1.67'")
+            p.locator('#app-version').evaluate('(e,v)=>e.textContent=v', 'v'+version)
             for sem,number,expected in [('3','01-ОСЭК-Текущий-семестр-демо',10),('1','02-ОСЭК-Прошлый-семестр-демо',9),('4','03-ОСЭК-Закрытый-семестр-демо',0)]:
                 p.locator('#course-semester').select_option(sem)
                 assert p.locator('#courses-list .course-card').count()==expected

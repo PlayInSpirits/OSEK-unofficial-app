@@ -526,7 +526,8 @@ class Bridge:
                 items = self.student_sections.curriculum(program)
                 logger.info("curriculum_loaded count=%d", len(items))
                 return {"ok": True, "items": list(items), "complete": getattr(items, "complete", False),
-                        "semesters": getattr(items, "semesters", []), "selectedSemester": getattr(items, "selected", "")}
+                        "semesters": getattr(items, "semesters", []), "selectedSemester": getattr(items, "selected", ""),
+                        "diagnostics": getattr(items, "diagnostics", {})}
         except SDOError as error:
             logger.warning("curriculum_failed type=SDOError")
             return {"ok": False, "error": str(error)}

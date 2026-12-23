@@ -1164,11 +1164,28 @@ body[data-theme] .app .theme-options .theme-option-label small { color:var(--des
   color:var(--desk-ink); background:var(--desk-tint); border-inline-start:4px solid var(--desk-hot);
   margin:0 0 9px; padding:10px; line-height:1.3;
 }
-#course-reference-content .reference-module-actions .study-ai-button {
-  width:100%; background:var(--desk-main); color:#fff; border-color:var(--desk-main); text-align:start;
-}
+/* Keep the foreground/background pair local to this control, including light themes.
+   A completed section is a quiet, readable status instead of a faded primary action. */
 body[data-theme] #course-reference-content .reference-module-actions .study-ai-button {
-  background:var(--desk-hover);
+  width:100%; text-align:start; background:var(--desk-main); color:#fff;
+  border:1px solid var(--desk-main); opacity:1;
+}
+body[data-theme] #course-reference-content .reference-module-actions .study-ai-button:enabled:is(:hover,:active) {
+  background:var(--desk-hover); color:#fff; border-color:var(--desk-hover);
+}
+body[data-theme] #course-reference-content .reference-module-actions .study-ai-button:focus-visible {
+  outline:2px solid var(--desk-link); outline-offset:2px;
+}
+body[data-theme] #course-reference-content .reference-module-actions .study-ai-button:disabled {
+  background:var(--desk-card); color:var(--desk-dim); border-color:var(--desk-border);
+}
+body[data-theme] #course-reference-content .reference-module-actions .study-ai-button[data-summary-ready=true] {
+  background:var(--desk-tint); color:var(--desk-ink); border-color:var(--desk-border);
+}
+body[data-theme] #course-reference-content .reference-module-actions .study-ai-button[data-summary-ready=true]::before {
+  content:""; display:inline-block; width:.34em; height:.66em; margin-inline:.22em .75em;
+  border:solid currentColor; border-width:0 .13em .13em 0; transform:rotate(42deg);
+  vertical-align:.04em;
 }
 #course-reference-content .reference-topic { display:block; padding:3px 0; }
 #course-reference-content .reference-topic-link {
@@ -1950,3 +1967,18 @@ body[data-theme=pearl] .plan-course-group article.plan-course-closed .course-mar
 .course-plan-filters label { position:relative; }
 .course-plan-filters label::after { content:''; pointer-events:none; position:absolute; inset-inline-end:14px; bottom:16px; width:6px; height:6px; border:solid currentColor; border-width:0 1.8px 1.8px 0; transform:rotate(45deg); }
 body[data-theme] .course-plan-filters select:not([multiple]):not([size]) { appearance:none; padding-inline-end:2.1rem; background-image:none; }
+
+/* A missing overall percentage is not zero. Keep the explanation separate from course values. */
+.progress-explanation { margin:3px 5px 10px 0; font-size:.8rem; line-height:1.35; overflow-wrap:anywhere; }
+.progress-heading .progress-course-name { min-width:0; overflow-wrap:anywhere; }
+
+.plan-diagnostic { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; min-width:0; }
+.plan-diagnostic button { max-width:100%; overflow-wrap:anywhere; }
+.plan-diagnostic textarea { flex:0 0 100%; max-width:100%; min-height:5rem; }
+
+/* Only populated groups exist: a fine divider like the one between study-plan rows. */
+#home-progress:has(> .progress-group) { row-gap:11px; }
+#home-progress > .progress-group {
+  display:grid; row-gap:16px; min-inline-size:0;
+  border-block-start:1px solid var(--border); padding-block-start:10px;
+}

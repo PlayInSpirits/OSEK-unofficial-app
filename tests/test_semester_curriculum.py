@@ -186,3 +186,87 @@ class SemesterCurriculumTests(unittest.TestCase):
         course = SITE+'/course/view.php?id=204&pid=12'
         self.assertFalse(self.b.topics(course)['ok'])
         self.assertNotIn(course,self.seen)
+
+    def test_explicit_selected_label_bootstrap_and_js_options_retain_current_rows(self):
+        self.pages[PLAN] = ('<div class="dropdown"><div><small>Выбран</small> <strong>Семестр 3</strong></div>'
+            '<ul>' + ''.join(f'<li><a href="#" class="dropdown-item" onclick="selectSemester({n})">Семестр {n}</a></li>'
+                             for n in range(1,7)) + '</ul></div>'
+            +card('Изучаю','В процессе изучения','/course/view.php?id=204'))
+        result=self.b.curriculum(PID)
+        self.assertEqual(result['selectedSemester'],'3'); self.assertEqual(result['items'][0]['semester'],'3')
+        self.assertEqual(len(result['semesters']),6); self.assertFalse(result['complete'])
+        self.assertEqual(self.seen,['/',PLAN])
+        self.assertEqual(next(s for s in result['semesters'] if s['semester']=='1')['reason'],'no_read_link')
+        self.assertIn('customHandler',result['diagnostics']['controlKinds'])
+
+    def test_active_parent_and_bootstrap_trigger_point_to_same_semester(self):
+        self.pages[PLAN]=('<button class="dropdown-toggle" data-bs-toggle="dropdown"><span>Семестр 3</span></button>'
+            '<ul><li class="active"><a href="#">Семестр 3</a></li><li><a href="#">Семестр 2</a></li></ul>'
+            +card('Текущий','В процессе изучения','/course/view.php?id=204'))
+        r = self.b.curriculum(PID)
+        self.assertEqual(r['selectedSemester'],'3')
+        self.assertEqual(set(r['diagnostics']['selectionSignals']),{'current','label'})
+
+    def test_explicit_tab_targets_local_panels_keeping_disabled_or_nested_hidden_closed(self):
+        self.pages[PLAN]=('''<div role="tablist">
+            <button role="tab" aria-controls="x1">Семестр 1</button>
+            <button role="tab" aria-controls="x2" aria-selected="true">Семестр 2</button>
+            <button role="tab" aria-controls="x3">Семестр 3</button>
+            <button role="tab" aria-controls="x4" disabled>Семестр 4</button></div>'''
+            +'<div id="x1" role="tabpanel" hidden>'+card('Бывший','Зачтено')+'</div>'
+            +'<div id="x2" role="tabpanel" class="tab-pane active">'+card('Текущий','В процессе изучения','/course/view.php?id=204')
+            +'<div hidden>'+card('Внутренне скрыт','В процессе изучения','/course/view.php?id=999')+'</div></div>'
+            +'<div id="x3" role="tabpanel" hidden><p>Доступ закрыт</p>'+card('За условием','В процессе изучения','/course/view.php?id=555')+'</div>'
+            +'<div id="x4" role="tabpanel" hidden>'+card('За выключенной вкладкой','В процессе изучения','/course/view.php?id=444')+'</div>')
+        r = self.b.curriculum(PID)
+        self.assertEqual([(i['semester'],i['title']) for i in r['items']], [('2','Текущий'),('1','Бывший')])
+        self.assertEqual({s['semester']:s['status'] for s in r['semesters']},
+                         {'1':'loaded','2':'loaded','3':'locked','4':'unavailable'})
+        self.assertEqual(self.seen,['/',PLAN])
+
+    def test_readonly_semester_get_form_submit_onchange(self):
+        def form(n):
+            return ('<form action="/" method="get"><input type="hidden" name="pid" value="12"><select name="sem" onchange="this.form.submit();">'
+                    +''.join(f'<option value="{i}" '+('selected' if i==n else '')+f'>Семестр {i}</option>' for i in [1,2])
+                    +'</select></form>')
+        self.pages[PLAN]=form(2)+card('Нынешний','В процессе изучения','/course/view.php?id=222')
+        self.pages[SITE+'/?pid=12&sem=1']=form(1)+card('Старый','Зачтено')
+        self.assertTrue(self.b.curriculum(PID)['complete'])
+        self.assertEqual(self.seen,['/',PLAN,SITE+'/?pid=12&sem=1'])
+
+    def test_diagnostics_are_schema_only_including_when_unrecognized_urls_or_actions_occur(self):
+        url = '/?pid=12&privateKey=SECRET&semester=5'
+        self.pages[PLAN]=(f'<a data-url="{url}">Семестр 5</a><button role="combobox">Семестр 3</button>'
+            +'<select><option value="DEMO_TOKEN">Семестр 4</option></select>'
+            +card('Личная фамилия','Зачтено','/course/view.php?id=37937'))
+        r=self.b.curriculum(PID); diag=r['diagnostics']
+        self.assertTrue(all(term not in str(diag) for term in [
+            'SECRET','privateKey', 'DEMO_TOKEN','Личная фамилия','Зачтено','37937',SITE,'/course','pid']))
+        self.assertEqual(set(diag),{'format','selectedSemester','visibleCards','selectionSignals','controlKinds','semesters'})
+        self.assertTrue(all(set(s)=={'semester','state','reason','source'} for s in diag['semesters']))
+        self.assertEqual(self.seen,['/',PLAN])
+
+    def test_conflicting_current_labels_are_not_resolved_by_course_names(self):
+        self.pages[PLAN]=('<button role="combobox">Семестр 1</button><button role="option" aria-selected="true">Семестр 3</button>'
+            +card('Трудовое право (3 семестр)','В процессе изучения','/course/view.php?id=204'))
+        r=self.b.curriculum(PID)
+        self.assertFalse(r['complete']);self.assertEqual(r['selectedSemester'],''); self.assertEqual(r['items'][0]['semester'],'')
+
+    def test_single_caption_and_unrelated_select_do_not_certify_full_plan(self):
+        self.pages[PLAN]=('<span>Выбран: Семестр 3</span><select><option>Студенты</option></select>'
+                         +card('Курс','В процессе изучения','/course/view.php?id=204'))
+        r=self.b.curriculum(PID)
+        self.assertEqual(r['selectedSemester'],'3'); self.assertFalse(r['complete'])
+
+    def test_data_url_or_simple_literal_redirect_reads_only_safe_same_plan_section(self):
+        def links(n):
+            return (f'<span class="select2-selection__rendered">Семестр {n}</span>'
+                    '<a data-url="/index.php?pid=12&amp;semester=1">Семестр 1</a>'
+                    '''<a onclick="location.href='/?pid=12&amp;semester=2';">Семестр 2</a>'''
+                    '<a data-url="/?pid=99&amp;semester=3">Семестр 3</a>'
+                    '''<a onclick="location.href='/?pid=12&amp;semester=4';other()">Семестр 4</a>''')
+        self.pages[PLAN]=links(1)+card('Предмет','В процессе изучения','/course/view.php?id=204')
+        self.pages[SITE+'/?pid=12&semester=2']=links(2)+card('Долг','Не зачтено')
+        r=self.b.curriculum(PID)
+        self.assertFalse(r['complete']); self.assertEqual(self.seen,['/',PLAN,SITE+'/?pid=12&semester=2'])
+        self.assertEqual([(i['semester'],i['accessible']) for i in r['items']], [('1',True),('2',False)])

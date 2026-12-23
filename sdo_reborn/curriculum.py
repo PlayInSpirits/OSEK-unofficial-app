@@ -1,11 +1,13 @@
 """Read student-visible curriculum cards. Never resolve a course by its name or enrollment."""
 import re
+from copy import deepcopy
+from dataclasses import dataclass, field
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
 
 from bs4 import BeautifulSoup
-from .client import BASE, SDOError, safe_url
+from .client import SDOError, safe_url
 
-SEMESTER = re.compile(r"(?:выбран\s*[:–-]?\s*)?(?:семестр\s*№?\s*(\d{1,2})|(\d{1,2})\s*(?:-й\s*)?семестр)", re.I)
+SEMESTER = re.compile(r"(?:выбран(?:ный)?\s*[:–—-]?\s*)?(?:семестр\s*№?\s*(\d{1,2})|(\d{1,2})\s*(?:-?[йый]+\s*)?семестр)(?:\s*\((?:выбран|текущий)\))?", re.I)
 PARAMS = {"sem", "semester", "semestr", "semesterid", "semester_id", "semestr_id", "term"}
 LOCKED = re.compile(r"\bдоступ\s+(?:к\s+семестру\s+)?закрыт\b", re.I)
 
@@ -20,7 +22,7 @@ def text(tag):
 
 def number(tag):
     match = SEMESTER.fullmatch(clean(text(tag)))
-    return str(int(match.group(1) or match.group(2))) if match else ""
+    return str(int(match.group(1) or match.group(2))) if match and int(match.group(1) or match.group(2)) else ""
 
 
 def _hidden(tag):
@@ -68,6 +70,7 @@ class CurriculumRows(list):
         self.semesters = list(semesters)
         self.complete = complete
         self.selected = selected
+        self.diagnostics = {}
 
 
 def _safe(href, base):
@@ -123,7 +126,7 @@ def _semester_url(href, pid, base):
     url = _safe(href, base)
     parsed = urlparse(url)
     query = parse_qs(parsed.query, keep_blank_values=True)
-    if parsed.path != "/" or parsed.params or parsed.fragment or query.get("pid") != [pid]:
+    if parsed.path not in {"/", "/index.php"} or parsed.params or parsed.fragment or query.get("pid") != [pid]:
         return ""
     keys = set(query) - {"pid"}
     if (len(keys) != 1 or not keys <= PARAMS
@@ -137,11 +140,11 @@ def _form_option(select, opt, pid, base):
     # same-program GET selector with explicitly supplied, numeric read-only fields.
     form = select.find_parent("form")
     name = select.get("name")
-    if not form or form.get("method", "get").lower() != "get" or name not in PARAMS or select.has_attr("onchange"):
+    if not form or form.get("method", "get").lower() != "get" or name not in PARAMS or (select.has_attr("onchange") and not re.fullmatch(r"\s*this\.form\.submit\(\)\s*;?\s*", str(select["onchange"]))):
         return ""
     action = _safe(form.get("action") or base, base)
     parsed = urlparse(action)
-    if parsed.path != "/" or parsed.params or parsed.fragment or len(form.select("select[name]")) != 1:
+    if parsed.path not in {"/", "/index.php"} or parsed.params or parsed.fragment or len(form.select("select[name]")) != 1:
         return ""
     fields = {}
     for control in form.select("input[name],button[name],textarea[name]"):
@@ -156,93 +159,227 @@ def _form_option(select, opt, pid, base):
     return _semester_url(urlunparse(parsed._replace(query=urlencode(fields))), pid, base)
 
 
-def _navigation(root, pid, base):
-    """Report only the visible site's links, not a series of constructed semester IDs."""
-    targets, selected = {}, set()
-    for tag in root.select("option, a, button, h2, h3, h4, h5, [aria-current]"):
+_TAGS = (
+    "option, a, button, h2, h3, h4, h5, [aria-current], [aria-selected], "
+    "[role=tab], [role=option], [role=combobox], [role=menuitem], "
+    "[aria-controls], [data-bs-toggle], [data-toggle], .dropdown-toggle, "
+    ".select2-selection__rendered, .filter-option-inner-inner, [data-url], [data-href]"
+)
+# Parsed as literal data only, never executed. Anything but a single redirect is rejected.
+_REDIRECT = re.compile(r"""\s*(?:window\.)?location(?:\.href)?\s*=\s*(["'])([^"'\\<>]+)\1\s*;?\s*(?:return false;?\s*)?$""")
+
+
+@dataclass
+class Nav:
+    links: dict = field(default_factory=dict)
+    panes: dict = field(default_factory=dict)
+    selected: str = ""
+    signals: set = field(default_factory=set)
+    controls: set = field(default_factory=set)
+    options: set = field(default_factory=set)
+
+
+def _navigation(page, pid, base):
+    nav = Nav()
+    candidates, urls, panes = {}, {}, {}
+    root = page.select_one("#frontpage-available-course-list") or page.select_one("#region-main") or page
+    def mark(n, signal):
+        candidates.setdefault(n, set()).add(signal)
+
+    tags = list(page.select(_TAGS))
+    # A common dropdown uses a plain <div><small>Выбран</small>Семестр 3</div>
+    # as its trigger. Require the exact *visible* label and a unique semester.
+    for word in page.find_all(string=re.compile(r"^\s*Выбран(?:ный)?(?:\s*[:–—-].*|\s+семестр.*)?\s*$", re.I)):
+        tag = word.parent
+        for _ in range(3):
+            if tag is None or tag.name in {"option","body","html","[document]"}:
+                break
+            if number(tag) and not _hidden(tag):
+                mark(number(tag), "label")
+                nav.controls.add("selectedLabel")
+                break
+            tag = tag.parent
+    for tag in tags:
         if _hidden(tag):
             continue
         n = number(tag)
+        if not n and tag.name != "option" and tag.get("aria-label"):
+            m = SEMESTER.fullmatch(clean(tag["aria-label"]))
+            if m and int(m.group(1) or m.group(2)):
+                n = str(int(m.group(1) or m.group(2)))
         if not n:
             continue
+        urls.setdefault(n, set())
         if tag.name == "option" and tag.find_parent("select"):
+            nav.controls.add("nativeSelect")
+            nav.options.add(n)
+            if re.fullmatch(r"[0-9]+", str(tag.get("value", ""))):
+                nav.controls.add("numericOption")
             select = tag.find_parent("select")
             if tag.has_attr("selected"):
-                selected.add(n)
-            target = _semester_url(tag.get("value"), pid, base)
-            if not target:
-                target = _form_option(select, tag, pid, base)
-            targets[n] = target if not disabled(tag) else ""
-        elif tag.name in {"a", "button"}:
-            if ("active" in tag.get("class", []) or tag.get("aria-current") in {"page","true"}
-                    or tag.get("aria-selected") == "true" or tag.get("aria-expanded") in {"true","false"}
-                    and tag.name == "button" and not tag.has_attr("href")):
-                selected.add(n)
-            target = _semester_url(tag.get("href"), pid, base) if tag.name == "a" else ""
-            if target and not disabled(tag) and not tag.has_attr("onclick"):
-                targets[n] = target
-            else:
-                targets.setdefault(n, "")
-        elif tag.name in {"h2","h3","h4","h5"}:
-            selected.add(n)
-    return targets, next(iter(selected)) if len(selected) == 1 else ""
+                mark(n, "native")
+            if select.get("onchange"):
+                nav.controls.add("changeHandler")
+            if select.find_parent("form"):
+                nav.controls.add("form")
+            if not disabled(tag):
+                target = _semester_url(tag.get("value"), pid, base) or _form_option(select, tag, pid, base)
+                if target:
+                    urls[n].add(target)
+            continue
+        classes = set(tag.get("class", []))
+        parent = tag.parent
+        if (tag.get("aria-current") in {"page","true"} or tag.get("aria-selected") == "true"
+                or "active" in classes or parent and parent.name == "li" and "active" in parent.get("class", [])):
+            mark(n, "current")
+        if (tag.get("role") == "combobox" or classes & {"dropdown-toggle","select2-selection__rendered","filter-option-inner-inner"}
+                or tag.get("data-toggle") == "dropdown" or tag.get("data-bs-toggle") == "dropdown"):
+            mark(n, "label")
+            nav.controls.add("customSelector")
+        if tag.name in {"h2","h3","h4","h5"} and not tag.find_parent(class_="columnGrid"):
+            mark(n, "heading")
+        if (tag.get("role") in {"option","menuitem","tab"} or "dropdown-item" in classes
+                or tag.get("data-toggle") in {"tab","pill"} or tag.get("data-bs-toggle") in {"tab","pill"}):
+            nav.options.add(n)
+        if disabled(tag):
+            continue
+        action = tag.get("onclick") or ""
+        if action and not _REDIRECT.fullmatch(action):
+            nav.controls.add("customHandler")
+            continue
+        raw = _REDIRECT.fullmatch(action).group(2) if action else (
+            tag.get("data-url") or tag.get("data-href") or tag.get("href"))
+        target = _semester_url(raw, pid, base)
+        if target:
+            urls[n].add(target)
+            nav.controls.add("planLink")
+            nav.options.add(n)
+        elif raw and str(raw).strip() not in {"#",""}:
+            nav.controls.add("otherTarget")
+        if (tag.get("role") == "tab" or tag.get("data-toggle") in {"tab","pill"}
+                or tag.get("data-bs-toggle") in {"tab","pill"}):
+            nav.controls.add("tab")
+            ref = tag.get("aria-controls")
+            if not ref:
+                fragment = tag.get("data-bs-target") or tag.get("data-target") or tag.get("href") or ""
+                ref = fragment[1:] if fragment.startswith("#") else ""
+            if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,100}", ref or ""):
+                continue
+            hits = root.find_all(id=ref, limit=2)
+            if len(hits) != 1:
+                continue
+            pane = hits[0]
+            if ((pane.get("role") != "tabpanel" and "tab-pane" not in pane.get("class", []))
+                     or _hidden(pane.parent) or pane.has_attr("inert") or pane.has_attr("disabled")
+                     or pane.get("aria-disabled") == "true" or set(pane.get("class", [])) & {"disabled","locked"}
+                     or pane.find_parent(class_="columnGrid")):
+                continue
+            panes.setdefault(n, {})[ref] = pane
+            if "active" in pane.get("class", []) and not _hidden(pane):
+                mark(n, "tab")
+    nav.links = {n: next(iter(v)) if len(v)==1 else "" for n,v in urls.items()}
+    for n, refs in panes.items():
+        if len(refs)==1 and sum(1 for v in panes.values() if next(iter(refs)) in v)==1:
+            nav.panes[n]=next(iter(refs.values()))
+    if len(candidates)==1:
+        nav.selected, nav.signals = next(iter(candidates.items()))
+        nav.links.setdefault(nav.selected, "")
+    else:
+        nav.signals = set().union(*candidates.values()) if candidates else set()
+    return nav
+
+
+def _read_scope(root, pid, semester, url):
+    if any(LOCKED.search(clean(str(label))) and not _hidden(label.parent)
+           and not label.parent.find_parent(class_="columnGrid")
+           and "columnGrid" not in label.parent.get("class", [])
+           for label in root.find_all(string=LOCKED)):
+        return [], "locked"
+    cards, partial = _cards(root, pid, semester, url)
+    if cards:
+        return cards, "partial" if partial else "loaded"
+    for label in root.find_all(string=True):
+        if not _hidden(label.parent) and clean(label).casefold().rstrip(".") in {
+            "нет дисциплин","в этом семестре нет дисциплин","в этом семестре дисциплин нет","дисциплины отсутствуют"
+        }:
+            return [], "empty"
+    return [], "unavailable"
+
+
+def _declared_pane(pane):
+    # A real, enabled, labelled tab explicitly targets this one panel. Normalise
+    # ONLY the inactive wrapper, never reveal nested hidden cards/restricted tabs.
+    root = deepcopy(pane)
+    if "active" not in root.get("class", []):
+        root["class"] = [*root.get("class", []), "active"]
+    root.attrs.pop("hidden", None)
+    root.attrs.pop("aria-hidden", None)
+    return root
 
 
 def parse_plan(client, soup, pid, base):
-    result = CurriculumRows()
-
-    def inspect(page, url, expected=""):
-        root = page.select_one("#frontpage-available-course-list") or page.select_one("#region-main") or page
-        # Some templates put the selector above the content region.
-        nav, selected = _navigation(page, pid, url)
-        n = selected or (expected if not nav else "")
-        if expected and selected != expected:
-            return nav, "", [], "unavailable"
-        # A visible, plan-level lock outranks markup still present behind the notice.
-        if any(LOCKED.search(clean(str(label))) and not _hidden(label.parent)
-               and not label.parent.find_parent(class_="columnGrid")
-               and "columnGrid" not in label.parent.get("class", [])
-               for label in root.find_all(string=LOCKED)):
-            return nav, n, [], "locked"
-        cards, partial = _cards(root, pid, n, url)
-        if cards:
-            return nav, n, cards, "partial" if partial else "loaded"
-        if any(clean(label).casefold().rstrip(".") in {"нет дисциплин", "в этом семестре нет дисциплин",
-                                                        "в этом семестре дисциплин нет", "дисциплины отсутствуют"}
-               for label in root.stripped_strings) and not root.select_one(".columnGrid"):
-            return nav, n, [], "empty"
-        return nav, n, [], "unavailable"
-
-    targets, current, rows, kind = inspect(soup, base)
-    result.extend(rows)
-    result.selected = current
-    states = {}
+    nav = _navigation(soup, pid, base)
+    current = nav.selected
+    if current and current in nav.panes:
+        scope = _declared_pane(nav.panes[current])
+    else:
+        scope = soup.select_one("#frontpage-available-course-list") or soup.select_one("#region-main") or soup
+        if nav.panes:
+            # Labeled panels are read once with their own semester; don't duplicate
+            # or classify them as unassigned if the initial selection is ambiguous.
+            scope = deepcopy(scope)
+            pane_ids = {pane.get("id") for pane in nav.panes.values()}
+            for pane in scope.select("[id]"):
+                if pane.get("id") in pane_ids:
+                    pane.decompose()
+    rows, kind = _read_scope(scope, pid, current, base)
+    result = CurriculumRows(rows, selected=current)
+    states, sources, reasons = {}, {}, {}
+    def record(n, state, source, reason=""):
+        states[n] = state
+        sources[n] = source
+        reasons[n] = reason or ("confirmed" if state in {"loaded","empty","locked"} else "unsupported_content")
     if current:
-        states[current] = kind
-    # Keep a read budget independent of any numbers in the selector.
+        record(current, kind, "page")
+    # Only already provided panels and explicit same-program, read-only links.
     visited = {base}
-    for sem, url in targets.items():
+    for sem, url in nav.links.items():
         if sem == current:
             continue
+        if sem in nav.panes:
+            extra, state = _read_scope(_declared_pane(nav.panes[sem]), pid, sem, base)
+            record(sem, state, "panel")
+            result.extend(extra)
+            continue
         if not url or url in visited or len(visited) >= 24:
-            states[sem] = "unavailable"
+            record(sem, "unavailable", "none", "limit" if len(visited)>=24 and url else "no_read_link")
             continue
         visited.add(url)
         try:
             page = BeautifulSoup(client._get(url), "html.parser")
-            _, actual, extra, state = inspect(page, url, sem)
+            actual = _navigation(page, pid, url)
+            if actual.selected != sem:
+                record(sem, "unavailable", "get", "response_mismatch")
+                continue
+            target = (_declared_pane(actual.panes[sem]) if sem in actual.panes else
+                      page.select_one("#frontpage-available-course-list") or page.select_one("#region-main") or page)
+            extra, state = _read_scope(target, pid, sem, url)
         except SDOError:
-            states[sem] = "unavailable"
+            record(sem, "unavailable", "get", "read_failed")
             continue
-        # No guessing if a GET redirected or returned the default semester instead.
-        if actual != sem:
-            states[sem] = "unavailable"
-            continue
-        states[sem] = state
+        record(sem, state, "get")
         result.extend(extra)
     messages = {"locked":"Доступ закрыт по учебному плану", "unavailable":"Не удалось подтвердить данные семестра",
                 "empty":"В этом семестре нет дисциплин", "partial":"Данные семестра получены не полностью", "loaded":""}
-    result.semesters = [{"semester": n, "status": state, "selected": n == current, "message": messages[state]} for n,state in states.items()]
-    result.complete = bool(current and targets and current in targets and kind in {"loaded","locked","empty"}
+    result.semesters = [{"semester": n, "status": state, "reason": reasons[n], "selected": n == current,
+                         "message": messages[state]} for n,state in states.items()]
+    # A heading alone confirms *which page* is open, but not how many semesters exist.
+    result.complete = bool(current and current in nav.links and nav.options and (len(nav.links)>1 or current in nav.options)
                            and all(s in {"loaded","locked","empty"} for s in states.values()))
+    # Export schema only. No raw HTML, attribute names/values, URLs, credentials,
+    # program/course IDs, names, actual grades, title, or navigation history.
+    result.diagnostics = {"format":"osek-plan-1", "selectedSemester": current, "visibleCards":len(rows),
+                          "selectionSignals":sorted(nav.signals), "controlKinds": sorted(nav.controls),
+                          "semesters":[{"semester":n,"state":state,"source":sources[n],"reason":reasons[n]}
+                                       for n,state in states.items()]}
     return result

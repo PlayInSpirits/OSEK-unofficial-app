@@ -36,14 +36,17 @@ with sync_playwright() as pw:
         }""")
         p.wait_for_function('!!window.hold')
         meter=p.locator('#home-progress-total')
-        assert meter.get_attribute('aria-valuenow') is None
+        # Plan 10 has no measurements yet: five 100% plus four 10% programs give 60%, not 54% or zero.
+        assert meter.is_visible() and meter.get_attribute('aria-valuenow')=='60'
+        assert p.locator('#home-progress-explanation').inner_text()=='По доступным данным'
         p.evaluate('window.allowLast=true;window.hold()')
         p.wait_for_function("document.querySelector('#home-progress-total').getAttribute('aria-valuenow')==='55'")
         number=p.locator('#home-progress-total-value')
+        assert p.locator('#home-progress-explanation').is_hidden()
         if number.count():
             assert number.inner_text()=='55%'
         assert p.locator('#home-progress .progress-course-name').count()==4
-        assert p.locator('#home-progress a, #home-progress button').count()==0
+        assert p.locator('#home-progress a.progress-course-name').count()==4
         assert p.get_by_text('Вне плана', exact=True).count()==0
         assert p.evaluate("calls.length === 24 && new Set(calls.map(x=>new URL(x).searchParams.get('id'))).size===24 && calls.every(x=>new URL(x).searchParams.has('pid'))"),p.evaluate('calls')
         assert p.evaluate('plansRead.length===10 && new Set(plansRead).size===10'),p.evaluate('plansRead')

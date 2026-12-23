@@ -618,7 +618,8 @@ function renderReferenceTopics() {
   content.replaceChildren();
   let section = element('div', 'reference-section');
   let topics = [];
-  function finishSection() {
+  // Capture the owner; a cached result can arrive after the next section has been built.
+  function finishSection(section, topics) {
     if (!section.firstChild) return;
     const reader = readerHistory.at(-1);
     const testOpen = reader && new URL(reader.originalUrl || reader.url).pathname.startsWith('/mod/quiz/');
@@ -626,7 +627,6 @@ function renderReferenceTopics() {
       const actions = element('div', 'reference-module-actions');
       section.querySelector('.reference-topic').before(actions);
       const sectionKey = JSON.stringify(topics.map(topic => topic.url));
-      const sectionTopics = topics;
       section.dataset.summarySection = sectionKey;
       const markReady = ready => {
         if (!ready) return;
@@ -639,16 +639,16 @@ function renderReferenceTopics() {
         pendingReferenceSections.add(sectionKey);
         syncReferenceSection(actions.parentElement);
         try {
-          return await generateSectionSummaries(sectionTopics, updateStatus);
+          return await generateSectionSummaries(topics, updateStatus);
         } finally {
           pendingReferenceSections.delete(sectionKey);
           content.querySelectorAll('[data-summary-section]').forEach(syncReferenceSection);
         }
       }, markReady);
       const account = accountVersion;
-      window.pywebview.api.study_pdf_topics(sectionTopics, 'cached').then(result => {
+      window.pywebview.api.study_pdf_topics(topics, 'cached').then(result => {
         if (account === accountVersion && section.isConnected && result.ok) {
-          markReady(result.data.filter(item => item.markdown).length === sectionTopics.length);
+          markReady(result.data.filter(item => item.markdown).length === topics.length);
         }
       }).catch(() => {});
       syncReferenceSection(section);
@@ -657,7 +657,7 @@ function renderReferenceTopics() {
   }
   for (const item of courseReference.topics) {
     if (item.kind === 'раздел') {
-      finishSection();
+      finishSection(section, topics);
       section = element('div', 'reference-section');
       section.append(element('h3', 'topic-section-title', item.title));
       topics = [];
@@ -674,7 +674,7 @@ function renderReferenceTopics() {
     }
     section.append(row);
   }
-  finishSection();
+  finishSection(section, topics);
   if (!content.firstChild) empty(content, 'СДО не вернула материалы этого предмета.');
   $('course-reference').scrollTop = 0;
 }
@@ -2238,6 +2238,49 @@ function courseGroups(parent, program, rows) {
     section.append(heading,grid); parent.append(section);
   }
 }
+// Copy only this compact, structural report. Never stringify the bridge response or page HTML.
+function safePlanDiagnostics(raw) {
+  if (raw?.format !== 'osek-plan-1' || !Number.isInteger(raw.visibleCards) || raw.visibleCards < 0 ||
+      !Array.isArray(raw.semesters) || !Array.isArray(raw.selectionSignals)) return null;
+  const sem = n => typeof n === 'string' && /^[1-9]\d?$/.test(n);
+  const known = (v,values) => typeof v === 'string' && values.includes(v);
+  if (!(raw.selectedSemester === '' || sem(raw.selectedSemester))) return null;
+  const result={format:'osek-plan-1',selectedSemester:raw.selectedSemester,visibleCards:raw.visibleCards,
+    selectionSignals:raw.selectionSignals.filter(v => known(v,['native','current','label','tab','heading','url'])).slice(0,6),
+    semesters:[]};
+  if (Array.isArray(raw.controlKinds)) {
+    const allowed=['selectedLabel','nativeSelect','numericOption','changeHandler','form','customSelector','customHandler','planLink','otherTarget','tab'];
+    result.controlKinds=allowed.filter(value=>raw.controlKinds.includes(value));
+  }
+  for (const entry of raw.semesters.slice(0,99)) {
+    if (!sem(entry?.semester) || !known(entry.state,['loaded','locked','empty','partial','unavailable']) ||
+      !known(entry.source,['page','get','panel','none']) ||
+      !known(entry.reason,['confirmed','no_read_link','response_mismatch','read_failed','unsupported_content','limit'])) return null;
+    result.semesters.push({semester:entry.semester,state:entry.state,source:entry.source,reason:entry.reason});
+  }
+  return result;
+}
+function semesterDiagnosticsControl(reports) {
+  const box=element('div','plan-diagnostic');
+  const copy=element('button','ghost','Скопировать диагностику семестров'); copy.type='button';
+  const notice=element('small','muted','Без ФИО, оценок и ссылок.'); notice.setAttribute('role','status');
+  box.append(copy,notice);
+  copy.addEventListener('click',async ()=>{
+    const text=JSON.stringify(reports.length===1 ? reports[0] : reports,null,2);
+    try {
+      await navigator.clipboard.writeText(text);
+      notice.textContent='Диагностика скопирована.';
+    } catch {
+      let area=box.querySelector('textarea');
+      if (!area) { area=element('textarea'); area.readOnly=true;
+        area.setAttribute('aria-label','Диагностика семестров для копирования'); box.append(area); }
+      area.value=text; area.focus(); area.select();
+      notice.textContent='Выделенный отчёт можно скопировать вручную.';
+    }
+  });
+  return box;
+}
+
 function paintCourseCatalog() {
   const list = $('courses-list'); list.replaceChildren();
   const select = $('course-semester'), programs = $('course-program');
@@ -2284,6 +2327,11 @@ function paintCourseCatalog() {
     !total && !notes ? (select.value ? 'Нет подтверждённых дисциплин для выбранного семестра.' :
       'Нет текущих дисциплин или задолженностей по загруженным учебным планам.') : '';
   if (msg) list.append(element('p','empty',msg));
+  if (partial) {
+    const reports=scope.map(p=>planMeta.get(String(p.id))).filter(meta=>meta && !meta.complete && meta.diagnostics)
+      .map(meta=>meta.diagnostics);
+    if (reports.length) list.append(semesterDiagnosticsControl(reports));
+  }
 }
 async function refreshCourseCatalog() {
   const account = accountVersion;
@@ -2309,7 +2357,7 @@ function requestProgramPlan(id) {
     if (account !== accountVersion) throw Error('Учётная запись изменилась');
     if (!result.ok || !Array.isArray(result.items)) throw Error(result.error || 'Учебный план недоступен');
     const previous = homePlanCache.get(id);
-    const meta = {complete:result.complete === true, selectedSemester:String(result.selectedSemester || ''), semesters:Array.isArray(result.semesters) ? result.semesters : []};
+    const meta = {complete:result.complete === true, stale:result.stale === true, diagnostics:safePlanDiagnostics(result.diagnostics), selectedSemester:String(result.selectedSemester || ''), semesters:Array.isArray(result.semesters) ? result.semesters : []};
     const changed = !previous || JSON.stringify(previous) !== JSON.stringify(result.items)
       || planFailures.has(id) || JSON.stringify(planMeta.get(id)) !== JSON.stringify(meta);
     if (changed) homePlanCache.set(id, result.items);
@@ -2381,8 +2429,35 @@ function saveProgress(url, data) {
   paintOverallProgress();
 }
 
-function orderedProgress() {
-  return [...progressRows.values()].sort((a, b) => a.done - b.done);
+const progressGroupLabels = new Map([
+  ['debt','Задолженности и просроченные дисциплины'],
+  ['current','Остальные дисциплины'],
+  ['done','Дисциплины с прогрессом 100%'],
+]);
+function placeProgressEntry(entry) {
+  const panel = $('home-progress'), row = entry.row;
+  // A full activity tracker does not supersede an academic debt in the plan.
+  const key = entry.debt ? 'debt' : entry.done ? 'done' : 'current';
+  const previous = row.parentElement;
+  if (previous?.dataset.progressGroup === key) return;
+  const keys = [...progressGroupLabels.keys()];
+  let group = [...panel.children].find(node => node.dataset.progressGroup === key);
+  if (!group) {
+    group = element('div','progress-group'); group.dataset.progressGroup=key;
+    group.setAttribute('role','group'); group.setAttribute('aria-label',progressGroupLabels.get(key));
+    const after = [...panel.children].find(node => keys.indexOf(node.dataset.progressGroup)>keys.indexOf(key));
+    panel.insertBefore(group,after || null);
+  }
+  // Current/debt groups follow plan order. A newly finished course goes last among completions.
+  const next = key === 'done' ? null :
+    [...group.children].find(node => +node.dataset.planOrder > +row.dataset.planOrder) || null;
+  const focus = row.contains(document.activeElement) ? document.activeElement : null;
+  if (row.isConnected && typeof group.moveBefore === 'function') group.moveBefore(row,next);
+  else {
+    group.insertBefore(row,next);
+    if (focus?.isConnected && document.activeElement !== focus) focus.focus({preventScroll:true});
+  }
+  if (previous?.classList.contains('progress-group') && !previous.childElementCount) previous.remove();
 }
 
 function paintOverallProgress() {
@@ -2390,56 +2465,67 @@ function paintOverallProgress() {
   const fill = meter.firstElementChild;
   const ids = [...new Set(cachedPrograms.map(p => String(p.id)))];
   const means = [];
+  let exact = ids.length > 0;
+  let observed = 0;
+  const now = Date.now(), fresh = t => Number.isFinite(t) && t <= now && now - t < progressFreshMs;
   for (const id of ids) {
-    if (!planMeta.get(id)?.complete || planFailures.has(id)) break;
+    const meta = planMeta.get(id);
+    if (!meta || meta.stale === true || planFailures.has(id) || !fresh(planTimes.get(id))) { exact = false; continue; }
     const rows = disciplineRows(homePlanCache.get(id));
-    if (!rows.length) break;
-    const ratios = rows.map(item => item.status === 'completed' ? 1 :
-      relevantCourse(item) && canOpenPlanItem(item) ? progressRatio(progressCache.get(courseKey(item.url))?.data) : null);
-    if (ratios.some(x => x === null)) break;
-    means.push(ratios.reduce((sum, ratio) => sum + ratio, 0) / rows.length);
+    const known = [];
+    for (const item of rows) {
+      // Only a passing result in this student's plan or an actual activity measurement counts.
+      // An absent plan, unsupported grade or empty activity tracker is never a recorded zero.
+      if (item.stale === true) continue;
+      const key = courseKey(item.url), cached = progressCache.get(key);
+      const measured = relevantCourse(item) && canOpenPlanItem(item) && !courseFailures.has(key) &&
+        !dirtyProgress.has(key) && fresh(cached?.time);
+      const ratio = item.status === 'completed' ? 1 : measured ? progressRatio(cached.data) : null;
+      if (ratio !== null) known.push(ratio);
+    }
+    if (!meta.complete || !rows.length || known.length !== rows.length) exact = false;
+    if (known.length) {
+      means.push(known.reduce((sum,value)=>sum+value,0) / known.length);
+      observed += known.length;
+    }
   }
-  const mean = ids.length && means.length === ids.length ? 100 * means.reduce((x,y) => x+y, 0) / ids.length : null;
-  const label = $('home-progress-total-value');
+  // Programs retain equal weight, even for an estimate. Entirely unmeasured programs are not zeroes.
+  const mean = means.length ? 100 * means.reduce((x,y)=>x+y,0)/means.length : null;
   const pct = mean === null ? null : mean === 100 ? 100 : Math.min(99.9, Math.round(10 * mean) / 10);
-  const text = pct === null ? '—' : pct.toLocaleString('ru-RU') + '%';
-  const scope = 'По доступным дисциплинам всех программ. Закрытые будущие семестры не учтены';
-  if (label) { label.textContent = text; label.title = pct === null ? 'Не хватает данных для общего процента' : scope; }
+  const label = $('home-progress-total-value'), explanation = $('home-progress-explanation');
+  const scope = !means.length ? 'Пока нет подтверждённых отметок для расчёта.' : !exact ? 'По доступным данным' : '';
+  const text = pct === null ? '' : pct.toLocaleString('ru-RU') + '%';
+  const detail = pct === null ? scope : exact ?
+    'Среднее по доступным дисциплинам всех программ. Закрытые будущие семестры не учтены.' :
+    'Предварительное среднее по доступным данным. Дисциплин с известным результатом: ' + observed +
+    '; программ с данными: ' + means.length + ' из ' + ids.length + '. Неизвестные результаты не учтены.';
+  if (label) { label.textContent = text; label.title = detail; }
+  explanation.textContent = scope;
+  explanation.title = detail;
+  explanation.classList.toggle('hidden',!scope);
   fill.style.width = (pct ?? 0) + '%';
-  meter.classList.toggle('hidden', pct === null);
-  if (pct === null) {
-    meter.removeAttribute('aria-valuenow');
-    meter.title = 'Средний прогресс пока недоступен';
-  } else {
-    meter.setAttribute('aria-valuenow', String(pct));
-    meter.title = text + '. ' + scope;
-  }
-  meter.setAttribute('aria-valuetext', meter.title);
+  meter.classList.remove('hidden');
+  if (pct === null) meter.removeAttribute('aria-valuenow');
+  else meter.setAttribute('aria-valuenow',String(pct));
+  meter.setAttribute('aria-label', exact ? 'Средний прогресс по всем учебным программам' :
+    means.length ? 'Предварительный прогресс по доступным данным' : 'Общий прогресс пока неизвестен');
+  meter.title = [text,detail].filter(Boolean).join('. ');
+  meter.setAttribute('aria-valuetext',meter.title);
 }
 
 function paintProgress(entry, data) {
   const {row, status, bar} = entry;
   const {completed, total} = data;
-  const done = total > 0 && completed >= total;
-  // A returned course with no tracked topics contributes zero recorded completions.
-  entry.ratio = total > 0 ? Math.max(0, Math.min(1, completed / total)) : 0;
+  // No tracked topics or a malformed count is unknown, never a zero grade.
+  entry.ratio = progressRatio(data);
+  const done = entry.ratio === 1;
   paintOverallProgress();
   const moved = row.isConnected && entry.done !== done;
   entry.done = done;
-  if (moved) {
-    if (done) {
-      // Finishing now appends this course after earlier completions.
-      progressRows.delete(courseKey(entry.url));
-      progressRows.set(courseKey(entry.url), entry);
-    }
-    // Update DOM order for keyboard navigation as well as visual order.
-    const order = orderedProgress();
-    const next = order[order.indexOf(entry) + 1];
-    $('home-progress').insertBefore(row, next?.row || null);
-  }
-  bar.classList.toggle('hidden', !total);
-  if (!total) {
-    status.textContent = 'Нет отметок СДО';
+  if (moved) placeProgressEntry(entry);
+  bar.classList.toggle('hidden', entry.ratio === null);
+  if (entry.ratio === null) {
+    status.textContent = total === 0 && completed === 0 ? 'Нет отметок СДО' : 'Нет данных';
     status.removeAttribute('title');
     return;
   }
@@ -2470,16 +2556,17 @@ async function drainProgress() {
         if (now - (planTimes.get(id) || 0) >= progressFreshMs) continue;
         for (const item of disciplineRows(homePlanCache.get(id))) {
           const key = courseKey(item.url);
-          if (relevantCourse(item) && canOpenPlanItem(item) && !all.has(key)) all.set(key,item.url);
+          if (item.stale !== true && !planMeta.get(id)?.stale && relevantCourse(item) && canOpenPlanItem(item) && !all.has(key)) all.set(key,item.url);
         }
       }
       const next = [...all].find(([key]) => {
         if (visitedCourses.has(key)) return false;
-        const row = progressRows.get(key), cached = progressCache.get(key);
+        const cached = progressCache.get(key);
         if (dirtyProgress.has(key)) return true;
         if (now - (courseFailures.get(key) || 0) < progressFreshMs) return false;
-        if (cached && now - cached.time < progressFreshMs) return false;
-        return progressRatio(cached?.data) !== 1 || (row && pendingProgress.has(row));
+        if (!courseFailures.has(key) && cached && cached.time <= now && now - cached.time < progressFreshMs) return false;
+        // A 100% activity tracker is still a measurement, not a plan-level passing grade.
+        return true;
       });
       if (!next) {
         const id = programs.find(id => !visitedPlans.has(id) && now - (planFailures.get(id)||0) >= progressFreshMs &&
@@ -2505,6 +2592,7 @@ async function drainProgress() {
         if (account !== accountVersion) return;
         if (progressCache.get(key) !== cached) continue;
         courseFailures.set(key, Date.now());
+        paintOverallProgress();
         const row = progressRows.get(key);
         if (row && !cached) row.status.textContent = 'Прогресс недоступен';
         if (row && cached) row.status.title = 'Не удалось обновить. Показан последний загруженный прогресс.';
@@ -2544,35 +2632,48 @@ function renderProgress(planItems) {
   progressRows.clear();
   clearTimeout(progressDwell);
   const panel = $('home-progress');
+  const oldFocus = document.activeElement?.closest('#home-progress .progress-course-name');
+  const focusKey = oldFocus?.closest('.progress-row')?.dataset.focusKey;
+  const scroll = panel.scrollTop;
   panel.replaceChildren();
-  const meter = $('home-progress-total');
-  meter.classList.add('hidden');
   paintOverallProgress();
   if (!Array.isArray(planItems)) { empty(panel, 'Загружаю учебный план…'); return; }
-  const shown = new Map();
-  for (const course of disciplineRows(planItems).filter(relevantCourse)) {
+  let shown = 0, restoreFocus = null;
+  // When the same accessible course occurs twice, keep its unresolved debt visible.
+  const rows = disciplineRows(planItems).filter(relevantCourse);
+  const debtKeys = new Set(rows.filter(item=>item.status !== 'active' && canOpenPlanItem(item)).map(item=>courseKey(item.url)));
+  for (const course of rows) {
     const url = canOpenPlanItem(course) ? course.url : '', key = courseKey(url);
+    if (key && (progressRows.has(key) || course.status==='active' && debtKeys.has(key))) continue;
     const row = element('div', 'progress-row');
+    row.dataset.planOrder = String(shown++);
+    if (key) row.dataset.focusKey=JSON.stringify([course.program,course.semester,key]);
     const heading = element('div', 'progress-heading');
     const status = element('small', 'progress-value', 'Загружаю…');
     const bar = element('progress', 'study-progress');
     bar.setAttribute('aria-label', course.title + ' · выполнено тем с отметками СДО');
     bar.classList.add('hidden');
-    heading.append(element('strong', 'progress-course-name', course.title), status);
+    // Exactly the same title component (and live permission check) as the neighbouring study plan.
+    const name = planTitle(course);
+    name.classList.add('progress-course-name');
+    heading.append(name, status);
     row.append(heading, bar);
     if (course.status !== 'active') row.append(element('small','muted',
       [statusLabel(course),semesterLabel(course)].filter(Boolean).join(' · ')));
-    const entry = {url, row, status, bar, dirty:false, done:false, ratio:null};
-    if (!url) { status.textContent = 'Нет данных'; shown.set(entry,row); continue; }
-    if (progressRows.has(key)) continue; // One activity measurement per accessible course.
-    progressRows.set(key, entry); shown.set(entry,row);
-    const cached = progressCache.get(key);
-    if (cached) paintProgress(entry, cached.data);
+    const entry = {url,row,status,bar,debt:course.status !== 'active',dirty:false,done:false,ratio:null};
+    if (!url) status.textContent = 'Нет данных';
+    else {
+      progressRows.set(key,entry);
+      const cached = progressCache.get(key);
+      if (cached) paintProgress(entry,cached.data);
+      if (focusKey && focusKey === row.dataset.focusKey) restoreFocus = name;
+    }
+    placeProgressEntry(entry);
   }
-  if (!shown.size) { empty(panel, planMeta.get($('nav-program').value)?.complete
+  if (!shown) { empty(panel, planMeta.get($('nav-program').value)?.complete
     ? 'Нет текущих дисциплин или задолженностей.' : 'Список текущих дисциплин пока не подтверждён.'); return; }
   paintOverallProgress();
-  panel.append(...[...shown.keys()].sort((a,b)=>a.done-b.done).map(entry => entry.row));
+  if (restoreFocus) { panel.scrollTop = scroll; restoreFocus.focus({preventScroll:true}); }
   queueProgress();
 }
 
