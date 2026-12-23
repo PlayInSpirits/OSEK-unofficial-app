@@ -272,6 +272,13 @@ mod tests {
         assert_eq!(release.version, Version::new(0, 85, 0));
         assert_eq!(release.tag, "OSEK-v0.85");
         assert_eq!(release.size, 34);
-        assert!(latest(&releases, &release.version).is_none());
+        let mut next = releases.pop().unwrap();
+        next.tag_name = "OSEK-v1.61".into();
+        next.assets[1].name = "OSEK-Linux-v1.61.0-x86_64.tar.gz".into();
+        for minor in [6, 51] {
+            let update = latest(std::slice::from_ref(&next), &Version::new(1, minor, 0)).unwrap();
+            assert_eq!(update.version, Version::new(1, 61, 0));
+        }
+        assert!(latest(&[next], &Version::new(1, 61, 0)).is_none());
     }
 }

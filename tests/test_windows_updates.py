@@ -1,4 +1,5 @@
 import hashlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -37,7 +38,7 @@ class WindowsUpdatesTests(unittest.TestCase):
             release('OSEK-v0.81', 'OSEK-Windows-v0.81.zip'),
         ]
         with patch.object(updates.requests, 'get') as get:
-            get.return_value.__enter__.return_value.json.return_value = rows
+            get.return_value.__enter__.return_value.iter_content.return_value = [json.dumps(rows).encode()]
             result = updates.check_release('0.79.0')
         self.assertEqual(result['version'], '0.81.0')
         self.assertTrue(result['asset'].endswith('/OSEK-v0.81/OSEK-Windows-v0.81.zip'))
@@ -46,7 +47,7 @@ class WindowsUpdatesTests(unittest.TestCase):
         row = release('OSEK-v0.80', 'OSEK-Windows-v0.80.zip')
         row['assets'][0]['digest'] = None
         with patch.object(updates.requests, 'get') as get:
-            get.return_value.__enter__.return_value.json.return_value = [row]
+            get.return_value.__enter__.return_value.iter_content.return_value = [json.dumps([row]).encode()]
             self.assertNotIn('version', updates.check_release('0.79.0'))
 
     def test_failed_background_download_can_retry_without_starting_installer(self):

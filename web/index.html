@@ -9,10 +9,17 @@
   <link rel="stylesheet" href="style.css">
 </head>
 <body data-theme="graphite">
-  <div class="window-controls" aria-label="Управление окном">
-    <button id="window-minimize" type="button" aria-label="Свернуть" title="Свернуть"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><path d="M3.5 11.5h9"/></svg></button>
-    <button id="window-maximize" type="button" aria-label="Развернуть" title="Развернуть"><svg class="window-icon-maximize" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><rect x="3.5" y="3.5" width="9" height="9"/></svg><svg class="window-icon-restore" viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><path d="M5.5 5.5V3.5h7v7h-2M3.5 5.5h7v7h-7z"/></svg></button>
-    <button id="window-close" type="button" aria-label="Закрыть" title="Закрыть"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" focusable="false"><path d="m4.5 4.5 7 7m0-7-7 7"/></svg></button>
+  <div class="window-controls" role="group" aria-label="Управление окном">
+    <button id="window-minimize" type="button" aria-label="Свернуть" title="Свернуть">
+      <svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><rect x="3.5" y="10" width="13" height="2.5" rx=".7"/></svg>
+    </button>
+    <button id="window-maximize" type="button" aria-label="Развернуть" title="Развернуть">
+      <svg class="window-icon-maximize" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="square" stroke-linejoin="round" d="M3.5 7.5v-4h4m5 0h4v4m0 5v4h-4m-5 0h-4v-4"/></svg>
+      <svg class="window-icon-restore" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="M6 2.5h10.5a1 1 0 0 1 1 1V14H16V4.5H6Z"/><path fill-rule="evenodd" d="M3.5 6h10a1 1 0 0 1 1 1v9.5a1 1 0 0 1-1 1h-10a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1Zm1 2.75v6.75h8V8.75Z"/></svg>
+    </button>
+    <button id="window-close" type="button" aria-label="Закрыть" title="Закрыть">
+      <svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><g transform="rotate(45 10 10)"><rect x="1.5" y="8.85" width="17" height="2.3" rx=".65"/><rect x="8.85" y="1.5" width="2.3" height="17" rx=".65"/></g></svg>
+    </button>
   </div>
   <div id="login" class="login-screen"><div class="login-drag pywebview-drag-region" aria-hidden="true"></div>
     <svg class="login-art" viewBox="0 0 1440 860" preserveAspectRatio="none" aria-hidden="true" focusable="false">
@@ -42,6 +49,7 @@
         <circle cx="720" cy="680" r="578" opacity=".12" stroke-dasharray="1 9"/>
         <use href="#orbit" class="light-trail" stroke-linecap="round" stroke-width="4" stroke-dasharray="1 510"/>
       </g>
+      <g class="login-book-reveal">
       <g class="page-fan">
         <use href="#leaves"/>
         <use class="turn-leaf" href="#folio" fill="url(#leaf-ink)" stroke="currentColor" opacity=".65"/>
@@ -53,6 +61,7 @@
           <use class="turn-leaf" href="#folio" fill="url(#leaf-ink)" stroke="currentColor" opacity=".65"/>
           <use class="light-trail" href="#page-edge" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="3" stroke-dasharray="2 300"/>
         </g>
+      </g>
       </g>
       <g class="starlight">
         <use href="#spark" x="166" y="194"/><use href="#spark" x="1148" y="268"/>
@@ -66,44 +75,39 @@
     <div class="login-card">
       <img class="app-icon" src="icon-64.png" srcset="icon-40.png 40w, icon-50.png 50w, icon-60.png 60w, icon-64.png 64w, icon-80.png 80w, icon-96.png 96w, icon-120.png 120w, icon-128.png 128w, icon-192.png 192w" sizes="(max-height: 800px) 40px, 64px" alt="ОСЭК">
       <p class="eyebrow">Колледж · ОСЭК</p>
-      <h1>Ваши знания в одном месте.</h1>
-      <p class="muted">Пароль хранится локально на вашем компьютере в системном хранилище учётных данных.</p>
+      <h1 class="login-title"><span>Ваши знания</span> <span>в одном месте</span></h1>
+      <p class="muted login-intro">Войдите в свой аккаунт колледжа, чтобы начать пользоваться лаунчером.<br>Пароль хранится локально в системном хранилище устройства.</p>
       <div id="resume-state" class="resume-state hidden"><span class="spinner"></span><span>Подключаюсь к sdo.i-spo.ru</span></div>
       <form id="login-form">
         <label for="username">Логин</label><input id="username" autocomplete="username" required>
-        <label for="password">Пароль</label><input id="password" type="password" autocomplete="current-password" required>
+        <label for="password">Пароль</label><input id="password" type="text" autocomplete="current-password" spellcheck="false" autocorrect="off" autocapitalize="none" required>
         <button type="submit" class="primary full">Войти</button>
       </form>
       <p id="login-status" class="status" role="status"></p>
-      <small>Неофициальный клиент · Данные входа остаются на этом компьютере</small>
+      <small class="login-disclaimer">Неофициальный клиент ОСЭК. Пользуйтесь им, соблюдая правила колледжа.</small>
     </div>
   </div>
 
   <div id="app" class="app hidden">
     <header class="app-header">
-      <div class="app-brand pywebview-drag-region"><img class="brand-icon" src="icon-32.png" srcset="icon-32.png 1x, icon-40.png 1.25x, icon-48.png 1.5x, icon-64.png 2x, icon-96.png 3x" alt="">ОСЭК</div>
-      <nav class="app-nav" aria-label="Разделы">
-        <button class="nav home-shortcut active" type="button" data-page="home">
-          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m2 11 10-8 10 8M5 10v11h5v-6h4v6h5V10"/></svg>
-          Главная
-        </button>
+      <div class="app-brand pywebview-drag-region"><img class="brand-icon" src="icon-32.png" srcset="icon-32.png 1x, icon-40.png 1.25x, icon-48.png 1.5x, icon-64.png 2x, icon-96.png 3x" alt=""><span class="brand-word">ОСЭК</span></div>
+      <nav id="app-navigation" class="app-nav" aria-label="Разделы">
+        <button class="nav home-shortcut active" type="button" data-page="home" aria-label="Главная" title="Главная">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m2 11 10-8 10 8M5 10v11h5v-6h4v6h5V10"/></svg><span class="nav-label">Главная</span></button>
         <details class="nav-group">
-          <summary><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8l10-5Zm-10 9 10 5 10-5M2 16l10 5 10-5"/></svg>Мои программы</summary>
+          <summary aria-label="Мои программы" title="Мои программы"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8l10-5Zm-10 9 10 5 10-5M2 16l10 5 10-5"/></svg><span class="nav-label">Мои программы</span></summary>
           <div class="nav-popover">
             <button class="nav" type="button" data-page="curriculum" data-program>Учебный план</button>
             <button class="nav" type="button" data-section="schedule" data-program>Учебный график</button>
             <button class="nav" type="button" data-section="grades" data-program>Зачётная книжка</button>
           </div>
         </details>
-        <button class="nav" type="button" data-page="courses">
-          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6c-3-2-6-3-10-2v15c4-1 7 0 10 2 3-2 6-3 10-2V4c-4-1-7 0-10 2Zm0 0v15"/></svg>
-          Курсы
-        </button>
-        <button class="nav" type="button" data-page="document-check">
-          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-11V5l-8-3-8 3v6c0 7 8 11 8 11Z"/><path d="m9 12 2 2 4-4"/></svg>Антиплагиат
-        </button>
+        <button class="nav" type="button" data-page="courses" aria-label="Курсы" title="Курсы">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6c-3-2-6-3-10-2v15c4-1 7 0 10 2 3-2 6-3 10-2V4c-4-1-7 0-10 2Zm0 0v15"/></svg><span class="nav-label">Курсы</span></button>
+        <button class="nav" type="button" data-page="document-check" aria-label="Антиплагиат" title="Антиплагиат">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-11V5l-8-3-8 3v6c0 7 8 11 8 11Z"/><path d="m9 12 2 2 4-4"/></svg><span class="nav-label">Антиплагиат</span></button>
         <details class="nav-group">
-          <summary><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 9 12 3l10 6H2Zm2 11h16M6 12v5m4-5v5m4-5v5m4-5v5M2 22h20"/></svg>Колледж</summary>
+          <summary aria-label="Колледж" title="Колледж"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 9 12 3l10 6H2Zm2 11h16M6 12v5m4-5v5m4-5v5m4-5v5M2 22h20"/></svg><span class="nav-label">Колледж</span></summary>
           <div class="nav-popover">
             <button class="nav" type="button" data-section="library">Вебинары</button>
             <button class="nav" type="button" data-section="news">Новости</button>
@@ -122,8 +126,10 @@
           <span id="count-notifications" class="quick-count hidden"></span>
         </button>
         <details class="nav-group account-menu">
-          <summary><span id="account-avatar" class="avatar" aria-hidden="true"></span><span class="account-label"><strong id="account-name">Студент</strong></span></summary>
+          <summary title="Аккаунт" aria-label="Аккаунт"><span id="account-avatar" class="avatar" aria-hidden="true"></span><span class="account-label"><strong id="account-name">Студент</strong></span></summary>
           <div class="nav-popover">
+            <button class="nav secondary-shortcut" type="button" data-page="messages">Сообщения</button>
+            <button class="nav secondary-shortcut" type="button" data-page="notifications">Уведомления СДО</button>
             <button class="nav" type="button" data-section="profile">Профиль</button>
             <button class="nav" type="button" data-page="settings">Настройки</button>
           </div>
@@ -131,6 +137,7 @@
       </div>
     </header>
     <main class="content">
+      <p id="update-waiting" class="update-waiting hidden" role="status"></p>
       <div id="message" class="message hidden" role="status"></div>
       <section id="page-home" class="page">
         <div class="dashboard">
@@ -150,7 +157,8 @@
                 <div id="home-deadlines" class="list dashboard-scroll" tabindex="0" role="region" aria-labelledby="home-deadline-heading"></div>
               </section>
               <section class="panel">
-                <h2 id="home-progress-heading">Прогресс обучения</h2>
+                <div class="aggregate-heading"><h2 id="home-progress-heading">Прогресс обучения</h2><span id="home-progress-total-value" class="progress-value"></span></div>
+                <div id="home-progress-total" class="progress-total hidden" role="progressbar" aria-label="Средний прогресс по всем учебным программам" aria-valuemin="0" aria-valuemax="100"><span aria-hidden="true"></span></div>
                 <div id="home-progress" class="progress-list dashboard-scroll" tabindex="0" role="region" aria-labelledby="home-progress-heading"></div>
               </section>
               <section class="panel">
@@ -172,7 +180,19 @@
           </section>
         </div>
       </section>
-      <section id="page-courses" class="page hidden"><div class="heading"><p class="eyebrow">ОБУЧЕНИЕ</p><h1>Ваши курсы</h1><p class="muted">Откройте курс, чтобы увидеть все доступные темы и материалы.</p></div><div id="courses-list" class="course-grid"></div></section>
+      <section id="page-courses" class="page hidden">
+        <div class="heading resource-heading course-plan-heading">
+          <div class="course-plan-title">
+            <p class="eyebrow">ОБУЧЕНИЕ</p><h1>Ваши курсы</h1>
+            <p class="muted">Выберите семестр, чтобы посмотреть дисциплины и оценки. В «Актуальных» видны и долги прошлых семестров.</p>
+          </div>
+          <div class="course-plan-filters">
+            <label id="course-program-label" class="hidden">Учебная программа<select id="course-program"></select></label>
+            <label>Семестр<select id="course-semester"><option value="">Актуальные</option></select></label>
+          </div>
+        </div>
+        <div id="courses-list" class="plan-course-groups"></div>
+      </section>
       <section id="page-curriculum" class="page hidden">
         <div class="heading resource-heading">
           <h1>Предметы и преподаватели</h1>
@@ -280,28 +300,16 @@
           <span class="theme-option-label"><strong>Графит и шампань</strong><small>Тёмная</small></span>
           <span class="theme-option-check" aria-hidden="true">✓</span>
         </label>
+        <label class="theme-option" data-theme-option="pearl">
+          <input type="radio" name="appearance" value="pearl" aria-label="Светлая шампань">
+          <span class="theme-preview" aria-hidden="true"><span class="theme-preview-top"><i></i><i></i><i></i></span><span class="theme-preview-main"><i></i><span></span><span></span></span><span class="theme-preview-side"><i></i><i></i><i></i></span></span>
+          <span class="theme-option-label"><strong>Светлая шампань</strong><small>Светлая</small></span>
+          <span class="theme-option-check" aria-hidden="true">✓</span>
+        </label>
         <label class="theme-option" data-theme-option="night">
           <input type="radio" name="appearance" value="night" aria-label="Ночной синий">
           <span class="theme-preview" aria-hidden="true"><span class="theme-preview-top"><i></i><i></i><i></i></span><span class="theme-preview-main"><i></i><span></span><span></span></span><span class="theme-preview-side"><i></i><i></i><i></i></span></span>
           <span class="theme-option-label"><strong>Ночной синий</strong><small>Тёмная</small></span>
-          <span class="theme-option-check" aria-hidden="true">✓</span>
-        </label>
-        <label class="theme-option" data-theme-option="cobalt">
-          <input type="radio" name="appearance" value="cobalt" aria-label="Кобальт и белый">
-          <span class="theme-preview" aria-hidden="true"><span class="theme-preview-top"><i></i><i></i><i></i></span><span class="theme-preview-main"><i></i><span></span><span></span></span><span class="theme-preview-side"><i></i><i></i><i></i></span></span>
-          <span class="theme-option-label"><strong>Кобальт и белый</strong><small>Светлая</small></span>
-          <span class="theme-option-check" aria-hidden="true">✓</span>
-        </label>
-        <label class="theme-option" data-theme-option="cream">
-          <input type="radio" name="appearance" value="cream" aria-label="Белый и кремовый">
-          <span class="theme-preview" aria-hidden="true"><span class="theme-preview-top"><i></i><i></i><i></i></span><span class="theme-preview-main"><i></i><span></span><span></span></span><span class="theme-preview-side"><i></i><i></i><i></i></span></span>
-          <span class="theme-option-label"><strong>Белый и кремовый</strong><small>Терракотовый акцент</small></span>
-          <span class="theme-option-check" aria-hidden="true">✓</span>
-        </label>
-        <label class="theme-option" data-theme-option="pine">
-          <input type="radio" name="appearance" value="pine" aria-label="Хвойный">
-          <span class="theme-preview" aria-hidden="true"><span class="theme-preview-top"><i></i><i></i><i></i></span><span class="theme-preview-main"><i></i><span></span><span></span></span><span class="theme-preview-side"><i></i><i></i><i></i></span></span>
-          <span class="theme-option-label"><strong>Хвойный</strong><small>Тёмная</small></span>
           <span class="theme-option-check" aria-hidden="true">✓</span>
         </label>
         <label class="theme-option" data-theme-option="plum">
@@ -334,12 +342,12 @@
           <button id="install-update" type="button" class="primary hidden">Установить</button>
         </div><div class="setting"><span><strong>Учётная запись</strong><small>Удалить сохранённый вход с этого компьютера</small></span><button id="logout" class="danger">Выйти</button></div><div class="setting"><span><strong>Журнал диагностики</strong><small id="log-path">Загрузка пути…</small></span></div></div><p class="muted note">Локальный журнал хранит этапы запуска, время запросов и коды ошибок. Пароли, ключи ИИ и текст сообщений в него не записываются.</p></section>
     </main>
+    <footer class="release-footer" aria-label="Версия приложения">
+      <button id="return-to-quiz" type="button" class="primary hidden">Вернуться к тесту</button>
+      <span id="client-caption" class="client-caption hidden">Неофициальный клиент ОСЭК</span>
+      <span id="app-version"></span>
+    </footer>
   </div>
-  <button id="return-to-quiz" type="button" class="primary hidden">Вернуться к тесту</button>
-  <footer class="release-footer" aria-label="Версия приложения">
-    <span id="client-caption" class="client-caption hidden">Неофициальный клиент ОСЭК</span>
-    <span id="app-version"></span>
-  </footer>
   <dialog id="key-dialog" class="student-card-dialog" aria-labelledby="key-heading">
     <h2 id="key-heading">Ключ Gemini не подключён</h2>
     <p>Для работы ИИ нужен API-ключ. Его можно добавить здесь или в настройках ОСЭК.</p>
@@ -358,6 +366,17 @@
     <progress id="dialog-update-progress" aria-label="Ход обновления"></progress>
     <div class="update-actions">
       <button id="update-continue" type="button" class="ghost hidden">Продолжить работу</button>
+    </div>
+  </dialog>
+  <dialog id="release-notice" class="release-notice" aria-labelledby="release-title" aria-describedby="release-range">
+    <div class="release-notice-body">
+      <p class="release-kicker"><svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="8"/><path d="m6.25 10 2.45 2.45 5.1-5.35"/></svg> Обновление установлено</p>
+      <h2 id="release-title" tabindex="-1">Что нового</h2>
+      <p id="release-range" class="release-range"></p>
+      <ul id="release-items" class="release-items"></ul>
+      <p id="release-meta" class="release-meta" hidden></p>
+      <p id="release-ack-status" class="release-meta" role="status" hidden>Не удалось сохранить отметку о просмотре. При следующем запуске это окно может появиться снова.</p>
+      <div class="release-action"><button type="button" class="primary" id="release-done" autofocus>Продолжить</button></div>
     </div>
   </dialog>
   <script src="contacts.js"></script>

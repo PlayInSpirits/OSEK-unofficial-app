@@ -2,26 +2,35 @@
 
 import json
 import os
+import hashlib
 import selectors
 import subprocess
 import sys
 from pathlib import Path
 
+from .. import release_catalog
 from ..diagnostic_log import logger
+from ..update_journal import acknowledge_launch
 from . import native
 
 
 def check_release(installed):
-    try:
-        release = json.loads(native.run("check-release", installed))
-        return {"ok": True, **(release or {})}
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        logger.warning("release_check_failed type=%s", type(error).__name__)
-        return {"ok": False, "error": "Не удалось проверить обновления. Повторите попытку."}
+    return release_catalog.check_release(installed, "linux")
 
 
 def _cache_dir():
     return Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "osek-linux" / "updates"
+
+
+def verified_cached(release):
+    path = _cache_dir() / f"OSEK-Linux-v{release['version']}-x86_64.tar.gz"
+    try:
+        if path.stat().st_size != release["size"]:
+            return False
+        with path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest() == release["digest"]
+    except OSError:
+        return False
 
 
 def download_release(release):
@@ -30,7 +39,7 @@ def download_release(release):
         return {"ok": True, **release, "ready": True}
     except (OSError, subprocess.SubprocessError) as error:
         logger.warning("release_download_failed type=%s", type(error).__name__)
-        return {"ok": False, "error": "Не удалось скачать или проверить архив. Повторите попытку."}
+        return {**release, "ok": False, "error": "Не удалось скачать или проверить архив. Повторите попытку."}
 
 
 def update_error():
@@ -41,14 +50,7 @@ def update_error():
 
 
 def confirm_update_started():
-    marker = os.environ.pop("OSEK_UPDATE_READY", "")
-    if marker:
-        path = Path(marker)
-        if path.name == "started" and path.parent.name.startswith(".osek-update-"):
-            try:
-                path.touch(exist_ok=False)
-            except OSError:
-                logger.warning("update_start_confirmation_failed")
+    return acknowledge_launch(native.application_executable(), "linux")
 
 
 def install_release(release):

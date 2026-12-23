@@ -1,4 +1,5 @@
 import json
+import threading
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -126,6 +127,10 @@ class LinuxRegressions(unittest.TestCase):
         self.addCleanup(bridge.client.close)
         quit_app = self.enterContext(patch.object(bridge, "_quit"))
         self.enterContext(patch.object(app, "update_error", return_value=""))
+        bridge._update_supported = True  # Simulated packaged app; no GitHub or native installer.
+        bridge._installed_version = "0.71.0"
+        self.enterContext(patch.object(bridge._update_journal, "ready", return_value=None))
+        self.enterContext(patch.object(bridge._update_journal, "save_ready"))
         release = {"ok": True, "version": "0.72.0"}
         ready = {**release, "ready": True}
         with (
@@ -143,7 +148,7 @@ class LinuxRegressions(unittest.TestCase):
             self.assertTrue(bridge.check_for_update()["ready"])
             self.assertTrue(bridge.install_update()["ok"])
             quit_app.assert_called_once_with()
-            self.assertEqual(bridge.check_for_update(), {"working": True})
+            self.assertEqual(bridge.check_for_update(), {"working": True, "checked": True, "supported": True})
 
     def test_filters_untrusted_content_and_keeps_college_links(self):
         soup = BeautifulSoup(
@@ -478,7 +483,8 @@ class EssayAttachmentTests(unittest.TestCase):
         self.assertEqual(describe(html.replace('value="42"', 'value="43"')), [])
 
     def test_draft_without_course_or_pdf_excludes_upload_step(self):
-        bridge = SimpleNamespace(client=MagicMock(), _lock=MagicMock(), _study_config=MagicMock(),
+        bridge = SimpleNamespace(_update_gate=threading.Lock(), _restarting=False, _update_work=0,
+                                 client=MagicMock(), _lock=MagicMock(), _study_config=MagicMock(),
                                  _study_ai=MagicMock(), window=MagicMock(), student_sections=MagicMock())
         bridge.client.username = "test"
         bridge._study_config.return_value = {"key": "fixture"}
@@ -527,6 +533,8 @@ class CourseProgressTests(unittest.TestCase):
         ]
         sections = StudentSections(client)
         url = 'https://sdo.i-spo.ru/course/view.php?id=17'
+        sections._programs = [{"id": "12"}]
+        client.curriculum.return_value = [{"accessible": True, "url": url}]
         self.assertEqual(sections.course(url)["progress"], {"completed": 1, "total": 2})
         self.assertEqual(sections.course_progress(url), {"completed": 1, "total": 2})
         client._get.assert_called_once_with(url)
@@ -577,7 +585,8 @@ class QuizUploadRulesTests(unittest.TestCase):
 class AssignmentFormatTests(unittest.TestCase):
     def test_pdf_draft_with_cover_and_table(self):
         import pypdfium2
-        bridge = SimpleNamespace(client=MagicMock(), _lock=MagicMock(), _study_config=MagicMock(), _study_ai=MagicMock(), window=MagicMock())
+        bridge = SimpleNamespace(_update_gate=threading.Lock(), _restarting=False, _update_work=0,
+                                 client=MagicMock(), _lock=MagicMock(), _study_config=MagicMock(), _study_ai=MagicMock(), window=MagicMock())
         bridge.client.username = "test"
         bridge._study_config.return_value = {"key": "fixture"}
         bridge._study_ai.assignment.return_value = [{
@@ -591,6 +600,12 @@ class AssignmentFormatTests(unittest.TestCase):
                 "Заполните таблицу", {"name":"Тест Пример", "group":"1", "specialty":"Пример"}, "pdf")
             self.assertTrue(result.get("saved"), result)
             self.assertTrue(bridge.window.create_file_dialog.call_args.kwargs["save_filename"].endswith(".pdf"))
+            with ZipFile(path.with_suffix(".docx")) as archive:
+                xml = archive.read("word/document.xml").decode()
+                self.assertIn("<w:tbl>", xml)
+                self.assertIn("<w:pageBreakBefore/>", xml)
+                self.assertNotIn("txbxContent", xml)
+                self.assertIn('w:sz w:val="28"', archive.read("word/styles.xml").decode())
             with pypdfium2.PdfDocument(path) as pdf:
                 self.assertEqual(len(pdf), 2)
                 for index, expected in enumerate(("Тест Пример", "Значение")):

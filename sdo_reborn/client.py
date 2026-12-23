@@ -24,6 +24,10 @@ class SDOError(Exception):
     """A deliberately non-sensitive error displayed to the user."""
 
 
+class SDONotFound(SDOError):
+    """The requested page was not found (may follow a successful POST redirect)."""
+
+
 class _AuthenticationRequired(SDOError):
     """An HTTP authentication response that a safe read may retry once."""
 
@@ -129,7 +133,7 @@ class SDOClient:
                 continue
             if response.status_code >= 400:
                 response.close()
-                error = _AuthenticationRequired if response.status_code in (401, 403) else SDOError
+                error = _AuthenticationRequired if response.status_code in (401, 403) else (SDONotFound if response.status_code == 404 else SDOError)
                 raise error(f"СДО вернула ошибку HTTP {response.status_code}")
             return response
         raise SDOError("Слишком много перенаправлений СДО")
@@ -297,40 +301,10 @@ class SDOClient:
                 url = safe_url(link["href"])
                 self._program_starts[pid] = url
                 return result + [{"title": "Начать обучение", "url": "", "start_program": pid}]
-        for card in soup.select(".columnGrid"):
-            link = card.select_one('.columnGrid h5 a[href*="/course/view.php"]')
-            if not link:
-                continue
-            teacher = card.select_one(".course-teacher-plan-name")
-            teacher_link = teacher.select_one('a[href*="/user/profile.php"]') if teacher else None
-            avatar = card.select_one('img.userpicture[src]')
-            hours = card.select_one(".time-span")
-            control = card.select_one(".control-div")
-            grade = card.select_one(".rate-span")
-            try:
-                url = safe_url(link.get("href", ""))
-            except SDOError:
-                continue
-            teacher_url = ""
-            teacher_avatar = ""
-            try:
-                if teacher_link:
-                    teacher_url = safe_url(teacher_link["href"])
-                if avatar:
-                    teacher_avatar = safe_url(avatar["src"])
-            except SDOError:
-                logger.info("curriculum_teacher_link_unavailable")
-            result.append({
-                "title": link.get_text(" ", strip=True),
-                "teacher": teacher.get_text(" ", strip=True) if teacher else "",
-                "teacher_url": teacher_url,
-                "teacher_avatar": teacher_avatar,
-                "hours": hours.get_text(" ", strip=True) if hours else "",
-                "control": control.get_text(" ", strip=True) if control else "",
-                "grade": grade.get_text(" ", strip=True) if grade else "",
-                "url": url,
-            })
-        return result
+        from .curriculum import parse_plan
+        parsed = parse_plan(self, soup, pid, safe_url(f"/?pid={pid}"))
+        parsed[:0] = result
+        return parsed
 
     def sign_student_card(self, pid):
         if not isinstance(pid, str) or not pid.isdecimal():

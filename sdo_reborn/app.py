@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -14,12 +15,16 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
+from functools import wraps
 from pathlib import Path
 
 import webview
 from keyring.errors import PasswordDeleteError
 from PIL import Image
 
+from . import release_catalog
+from .update_journal import UpdateJournal
+from .appearance import read_theme, write_theme
 from .client import SDOClient, SDOError
 from .diagnostic_log import LOG_DIR, log_path, setup_logging
 from .document_check import DocumentError, read_document
@@ -36,11 +41,12 @@ from .updates import (
     download_release,
     install_release,
     update_error,
+    verified_cached,
 )
 
 logger = logging.getLogger("osek")
 UI_EVENTS = {
-    "startup": {"bridge_ready", "settings_ready", "bootstrap_ready", "frame_ready"},
+    "startup": {"bridge_ready", "settings_ready", "interface_ready", "bootstrap_ready", "frame_ready"},
     "ui_error": {"release_status_failed", "login_failed", "promise_rejected"},
     "message_send": {"success", "failed"},
     "tab": {"home", "curriculum", "schedule", "grades", "courses", "document-check", "library", "news",
@@ -60,8 +66,6 @@ credential_store = CredentialKeyring()
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 ENABLED_SOUNDS = LOG_DIR / "sounds-enabled"
 APPEARANCE_FILE = LOG_DIR / "appearance.txt"
-DEFAULT_APPEARANCE = "graphite"
-APPEARANCES = {DEFAULT_APPEARANCE, "night", "cobalt", "cream", "pine", "plum"}
 
 
 def resource_path(name: str) -> Path:
@@ -107,6 +111,24 @@ class SessionLock:
                     self.owner = None
                     self.condition.notify_all()
 
+def _protect_inflight(method):
+    """Serialize the decision to restart with starting a native foreground operation."""
+    @wraps(method)
+    def protected(self, *args, **kwargs):
+        with self._update_gate:
+            if self._restarting:
+                return {"ok": False, "error": "Началась установка обновления."}
+            self._update_work += 1
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            with self._update_gate:
+                self._update_work -= 1
+    # pywebview uses getfullargspec when generating JS APIs, not __wrapped__.
+    protected.__signature__ = inspect.signature(method)
+    return protected
+
+
 class Bridge:
     PUBLIC_METHODS = (
         "quiz_pages", "study_ai", "study_pdf_topics", "study_assignment_doc", "lesson_pdf_page", "study_summary_page", "save_study_summary_pdf",
@@ -117,7 +139,7 @@ class Bridge:
         "search_people", "send_to_user", "mark_conversation_read", "mark_notification_read",
         "recordings", "activity_pick", "activity_submit", "app_version", "check_for_update",
         "logout", "settings", "set_autostart", "set_notification_sounds", "course_progress",
-        "window_command", "refresh_update", "install_update",
+        "window_command", "refresh_update", "install_update", "update_notice", "acknowledge_update_notice",
         "document_pick", "document_check", "document_check_progress", "document_open_link", "set_appearance",
         "set_meeting_subscription",
     )
@@ -143,7 +165,20 @@ class Bridge:
         self._stop = threading.Event()
         self._frame_ready = threading.Event()
         self._installed_version = resource_path("web/version.txt").read_text(encoding="ascii").strip()
-        self._release_status = {"ok": False}
+        self._update_platform = "windows" if os.name == "nt" else "linux"
+        self._update_supported = bool(getattr(sys, "frozen", False) and
+                                      (os.name == "nt" or sys.platform.startswith("linux")))
+        self._update_journal = UpdateJournal(LOG_DIR, application_executable(), self._update_platform)
+        self._update_gate = threading.Lock()
+        self._update_work = 0
+        self._restarting = False
+        self._first_check_done = not self._update_supported
+        self._release_status = {}
+        self._notice_lock = threading.Lock()
+        self._startup_verified = False
+        self._no_notice = False
+        self._history_loading = False
+        self._history_fallback = None
         self._release_check_lock = threading.Lock()
         self._documents = {}
         self._document_check_lock = threading.Lock()
@@ -153,7 +188,6 @@ class Bridge:
         self.window = window
         window.events.shown += lambda: logger.info("window_shown")
         window.events.loaded += lambda: logger.info("window_loaded")
-        window.events.loaded += confirm_update_started
         window.events.closing += self._closing
         window.events.maximized += self._window_maximized
         window.events.restored += self._window_restored
@@ -243,54 +277,138 @@ class Bridge:
 
     def _window_maximized(self):
         self._maximized = True
-        self.window.evaluate_js("window.setWindowMaximized(true)")
+        self.window.evaluate_js("window.setWindowMaximized?.(true)")
 
     def _window_restored(self):
         self._maximized = False
-        self.window.evaluate_js("window.setWindowMaximized(false)")
+        self.window.evaluate_js("window.setWindowMaximized?.(false)")
+
+    def _confirm_launch(self):
+        # A first normal launch never creates a receipt. A native rollback opens
+        # the previous executable *without* OSEK_UPDATE_READY.
+        with self._notice_lock:
+            if self._startup_verified:
+                return
+            if self._update_supported:
+                acknowledged, previous = confirm_update_started()
+                if acknowledged:
+                    self._update_journal.confirm(previous, self._installed_version)
+            self._startup_verified = True
+
+    def _load_notice_history(self, old, target):
+        notes = release_catalog.history(old, target, self._update_platform)
+        with self._notice_lock:
+            self._update_journal.add_history(target, notes)
+            self._history_fallback = notes
+            self._history_loading = False
+
+    def update_notice(self):
+        with self._notice_lock:
+            if not self._update_supported or not self._startup_verified or self._no_notice:
+                return None
+            receipt = self._update_journal.pending(self._installed_version)
+            if not receipt:
+                self._no_notice = True
+                return None
+            if receipt.pop("_history"):
+                if self._history_fallback is not None:
+                    receipt.update(self._history_fallback)
+                else:
+                    if not self._history_loading:
+                        self._history_loading = True
+                        threading.Thread(target=self._load_notice_history,
+                                         args=(receipt["fromVersion"], receipt["toVersion"]), daemon=True).start()
+                    return None
+            return receipt
+
+    def acknowledge_update_notice(self, notice_id):
+        with self._notice_lock:
+            ok = self._update_supported and self._update_journal.acknowledge(self._installed_version, notice_id)
+            if ok:
+                self._no_notice = True
+            return {"ok": ok}
 
     def check_for_update(self):
         status = self._release_status
-        result = {key: status[key] for key in ("version", "ready", "working", "error") if key in status}
-        if not result.get("working") and not result.get("error") and (failure := update_error()):
-            result["error"] = failure
-        return result
+        return {"supported": self._update_supported, "checked": self._first_check_done,
+                **{k: status[k] for k in ("version", "ready", "working", "error") if k in status}}
 
     def refresh_update(self, background=False):
-        if not self._release_check_lock.acquire(blocking=False):
+        if not self._update_supported or not self._release_check_lock.acquire(blocking=False):
             return self.check_for_update()
         try:
-            if background and self._release_status.get("ready"):
+            if self._restarting:
                 return self.check_for_update()
+            prior_status = self._release_status
             self._release_status = {"working": True}
+            if prior_status.get("ready"):
+                self._release_status["version"] = prior_status["version"]
             logger.info("update_check_start background=%d", bool(background))
             result = check_release(self._installed_version)
-            if result.get("version"):
+            self._first_check_done = True
+            previous = self._update_journal.ready(self._installed_version)
+            if result.get("ok"):
+                if not result.get("version") or release_catalog.version(result["version"]) <= release_catalog.version(self._installed_version):
+                    result = {"ok": True}
+                if previous and (previous.get("version") != result.get("version") or
+                                 previous.get("digest", previous.get("sha256")) != result.get("digest", result.get("sha256"))):
+                    self._update_journal.forget_ready(self._installed_version)
+            failed_install = update_error() if background else ""
+            if (not result.get("ok") and release_catalog.valid_cached(
+                    previous, self._installed_version, self._update_platform) and verified_cached(previous)):
+                # Offline: use only an already verified local package, verify again
+                # at install time. An online withdrawal is not an offline failure.
+                result = {**previous, "ok": True, "ready": True}
+            elif result.get("version") and release_catalog.version(result["version"]) > release_catalog.version(self._installed_version):
                 self._release_status = {"working": True, "version": result["version"]}
                 logger.info("update_download_start")
                 result = download_release(result)
+                if result.get("ready"):
+                    self._update_journal.save_ready(self._installed_version, result)
+            if background and result.get("ready") and prior_status.get("version") == result.get("version"):
+                failed_install = prior_status.get("error", "") if prior_status.get("ready") else failed_install
+            if (failed_install and not result.get("error") and
+                    (not result.get("version") or not previous or previous.get("version") == result["version"])):
+                result = {**result, "error": failed_install}
             logger.info("update_check_done ready=%d error=%d", bool(result.get("ready")), bool(result.get("error")))
             self._release_status = result
-            return self.check_for_update()
+        except (OSError, ValueError, TypeError) as error:
+            logger.warning("update_check_invalid type=%s", type(error).__name__)
+            self._release_status = {"error": release_catalog.CHECK_ERROR}
         finally:
+            self._first_check_done = True
             self._release_check_lock.release()
+        return self.check_for_update()
 
     def install_update(self):
         with self._release_check_lock:
             release = self._release_status
-            if not release.get("ready"):
-                return {"ok": False, "error": "Сначала скачайте обновление."}
+            if (not self._update_supported or not release.get("ready")
+                    or release_catalog.version(release["version"]) <= release_catalog.version(self._installed_version)):
+                return {"ok": False, "error": "Нет проверенного обновления для установки."}
+            with self._update_gate:
+                if self._update_work or self._restarting:
+                    return {"ok": False, "deferred": True}
+                self._restarting = True
             logger.info("update_install_start")
-            result = install_release(release)
-            logger.info("update_install_requested ok=%d", bool(result.get("ok")))
-            if result["ok"]:
+            try:
+                result = install_release(release)
+            except Exception:
+                # A failed helper must never terminate a working client.
+                logger.exception("update_install_exception")
+                result = {"ok": False, "error": "Обновление не установлено. Попробуйте ещё раз."}
+            if result.get("ok"):
                 self._release_status = {"working": True}
                 self._quit()
             else:
+                with self._update_gate:
+                    self._restarting = False
                 self._release_status = {**release, "error": result["error"]}
             return result
 
     def _release_background(self):
+        if not self._update_supported:
+            return
         while not self._stop.is_set():
             self.refresh_update(background=True)
             if self._stop.wait(15 * 60):
@@ -380,6 +498,7 @@ class Bridge:
     def course_progress(self, course_url: str, refresh=False):
         return self._section_operation("course_progress", self.student_sections.course_progress, course_url, refresh)
 
+    @_protect_inflight
     def start_program(self, program):
         try:
             with self._lock.hold():
@@ -388,6 +507,7 @@ class Bridge:
         except SDOError as error:
             return {"ok": False, "error": str(error)}
 
+    @_protect_inflight
     def sign_student_card(self, program):
         with self._lock.hold(priority=True):
             return self._section_operation("sign_student_card", self.student_sections.sign_student_card,
@@ -405,7 +525,8 @@ class Bridge:
                     raise SDOError("Учебная программа не найдена в текущей учётной записи")
                 items = self.student_sections.curriculum(program)
                 logger.info("curriculum_loaded count=%d", len(items))
-                return {"ok": True, "items": items}
+                return {"ok": True, "items": list(items), "complete": getattr(items, "complete", False),
+                        "semesters": getattr(items, "semesters", []), "selectedSemester": getattr(items, "selected", "")}
         except SDOError as error:
             logger.warning("curriculum_failed type=SDOError")
             return {"ok": False, "error": str(error)}
@@ -457,6 +578,7 @@ class Bridge:
             for identity, profile in state["profiles"].items() if profile.get("mode") == "gemini"
         ]}
 
+    @_protect_inflight
     def save_study_ai_settings(self, key, name):
         from uuid import uuid4
         username = self.client.username
@@ -481,6 +603,7 @@ class Bridge:
             logger.exception("study_key_save_failed")
             return {"ok": False, "error": "Не удалось сохранить ключ в системном хранилище учётных данных."}
 
+    @_protect_inflight
     def manage_study_ai_keys(self, action, identity=""):
         username = self.client.username
         if not username:
@@ -507,13 +630,16 @@ class Bridge:
             logger.exception("study_keys_manage_failed")
             return {"ok": False, "error": "Не удалось изменить сохранённые подключения."}
 
+    @_protect_inflight
     def quiz_pages(self, token):
         return self._section_operation("quiz_pages", self.student_sections.quiz_pages, token, priority=True)
 
+    @_protect_inflight
     def study_ai(self, scope, payload, cached_only=False):
         kind = "quiz" if isinstance(payload, dict) and "questions" in payload else "question"
         return self._study_ai.run(self.client.username, kind, scope, payload, self._study_config(), cached_only)
 
+    @_protect_inflight
     def study_pdf_topics(self, topics, mode="generate"):
         from .study_ai import AIError
         username = self.client.username
@@ -553,7 +679,9 @@ class Bridge:
         return self._section_operation("lesson_pdf", page, priority=True)
 
     # Черновик Word: загрузка PDF, запрос Gemini и проверка данных перед записью.
+    @_protect_inflight
     def study_assignment_doc(self, course, number, title, source_title, url, instructions, profile=None, output="docx"):
+        from .assignment_material import lesson_parts
         from .platforms.assignment_doc import document, filename, needs_tables
         from .study_ai import AIError
 
@@ -568,7 +696,7 @@ class Bridge:
                     "", instructions.replace("\xa0", " ").replace("\r", "")).strip()
             values = (title, source_title, instructions) if essay else (course, number, title, source_title, url, instructions)
             if (not username or any(not isinstance(value, str) or not value.strip() for value in values)
-                    or (not essay and not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", number))
+                    or (not essay and not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", number))
                     or len(instructions) > 16000 or any(len(value) > 1500 for value in values[:-1])):
                 raise AIError("Укажите дисциплину, номер темы, учебный материал и задания.")
             fields = ("name", "group", "specialty")
@@ -591,13 +719,13 @@ class Bridge:
                 config = self._study_config()
                 if not config.get("key"):
                     raise AIError("Выберите ключ Gemini в настройках ИИ.")
-                pdf = None if essay else self.student_sections.lesson_pdf(url)
+                materials = None if essay else lesson_parts(self.student_sections, url)
             # ФИО и группа нужны только для локального титула.
-            context = {"discipline": course, "topic": f"{number}. {title}", "specialty": student["specialty"],
+            context = {"discipline": course, "topic": f"{number}. {title}",
                        "assignment": instructions}
             if essay:
                 context = {"topic": title, "assignment": instructions}
-            tasks = self._study_ai.assignment(config["key"], context, pdf)
+            tasks = self._study_ai.assignment(config["key"], context, materials)
             numbered = set(re.findall(r"(?im)(?:^|\n)\s*задание\s+(\d+)", instructions))
             wants_tables = needs_tables(instructions)
             valid_tasks = isinstance(tasks, list) and 1 <= len(tasks) <= 30 and (
@@ -628,15 +756,9 @@ class Bridge:
                         break
             if not valid_tasks or (wants_tables and not any(task.get("tables") for task in tasks)):
                 raise AIError("Gemini вернул неполные задания. Попробуйте ещё раз.")
-            from .summary_pdf import assignment_pdf
-            render = assignment_pdf if output == "pdf" else document
-            draft = render(course, number, title, student["name"], student["group"], student["specialty"], tasks, source_title)
-            pages = None
-            if output == "pdf":
-                import pypdfium2
-                with pypdfium2.PdfDocument(draft) as generated:
-                    pages = len(generated)
-            suggestion = filename(course, number, **student, assignment=title if essay else "")
+            draft = document(course, number, title, student["name"], student["group"], student["specialty"],
+                             tasks, source_title)
+            suggestion = filename(course, number, **student, assignment=title if essay else "", instructions=instructions)
             if self.client.username != username:
                 raise AIError("Учётная запись изменилась.")
             selected = self.window.create_file_dialog(webview.FileDialog.SAVE, save_filename=str(Path(suggestion).with_suffix("." + output)),
@@ -646,17 +768,52 @@ class Bridge:
             path = Path(selected if isinstance(selected, str) else selected[0])
             if path.suffix.lower() != "." + output:
                 path = path.with_suffix("." + output)
-            path.write_bytes(draft)
+            if self.client.username != username:
+                raise AIError("Учётная запись изменилась.")
+            # Never overwrite the editable copy associated with an earlier export.
+            original = path
+            for index in range(1, 1000):
+                if index > 1:
+                    path = original.with_name(f"{original.stem} ({index}){original.suffix}")
+                if output == "pdf" and path.exists():
+                    continue
+                word = path.with_suffix(".docx")
+                try:
+                    with word.open("xb" if output == "pdf" else "wb") as stream:
+                        stream.write(draft)
+                    break
+                except FileExistsError:
+                    continue
+            else:
+                raise AIError("Выберите другое имя для черновика.")
+            pages, times = None, True
+            if output == "pdf":
+                from .platforms.assignment_pdf import convert
+                try:
+                    converted, pages, times = convert(draft)
+                    with path.open("xb") as stream:
+                        stream.write(converted)
+                except Exception:
+                    logger.exception("assignment_pdf_failed")
+                    return {"ok": False, "error": f"Word сохранён рядом с выбранным файлом ({word.name}). "
+                            "Не удалось создать PDF. Откройте Word и экспортируйте его в PDF."}
+            else:
+                path = word
+            result = {"ok": True, "saved": True, "pages": pages, "times": times,
+                      "wordName": word.name, "filename": path.name}
             try:
                 if os.name == "nt":
                     os.startfile(path)
                 else:
                     subprocess.Popen(["xdg-open", str(path.resolve())], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             except OSError:
-                return {"ok": True, "saved": True, "pages": pages, "opened": False}
-            return {"ok": True, "saved": True, "pages": pages, "opened": True}
+                return {**result, "opened": False}
+            return {**result, "opened": True}
         except (AIError, SDOError) as error:
             return {"ok": False, "error": str(error)}
+        except OSError:
+            logger.exception("assignment_file_failed")
+            return {"ok": False, "error": "Не удалось сохранить черновик. Проверьте имя файла и доступ к папке."}
         except Exception as error:
             logger.exception("study_assignment_failed type=%s", type(error).__name__)
             return {"ok": False, "error": "Не удалось создать черновик. Проверьте соединение и настройки Gemini."}
@@ -697,6 +854,7 @@ class Bridge:
             logger.exception("study_summary_render_failed type=%s", type(error).__name__)
             return {"ok": False, "error": "Не удалось открыть страницу конспекта."}
 
+    @_protect_inflight
     def save_study_summary_pdf(self, title, url):
         try:
             import re
@@ -718,6 +876,7 @@ class Bridge:
     def recordings(self, page, title):
         return self._section_operation("recordings", self.student_sections.recordings, page, title)
 
+    @_protect_inflight
     def activity_pick(self, token):
         try:
             section = self.student_sections
@@ -740,6 +899,7 @@ class Bridge:
         except SDOError as error:
             return {"ok": False, "error": str(error)}
 
+    @_protect_inflight
     def document_pick(self):
         section = self.student_sections
         result = self.window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=False)
@@ -756,6 +916,7 @@ class Bridge:
             self._documents["primary"] = entry
         return {"ok": True, "file": entry.metadata()}
 
+    @_protect_inflight
     def document_check(self, group):
         if not isinstance(group, str) or group not in GROUPS:
             return {"ok": False, "error": "Выберите тип работы."}
@@ -789,6 +950,7 @@ class Bridge:
     def document_open_link(self, url):
         return {"ok": open_check_link(url)}
 
+    @_protect_inflight
     def activity_submit(self, token, button, values, include_files):
         with self._lock.hold(priority=True):
             selected = self._activity_files.pop(token, ())
@@ -821,6 +983,8 @@ class Bridge:
         # Never pass free-form JS errors, course IDs or conversation IDs to the log.
         if not isinstance(kind, str) or not isinstance(detail, str):
             return {"ok": False}
+        if kind == "startup" and detail == "interface_ready":
+            self._confirm_launch()
         if kind == "startup" and detail == "frame_ready":
             self._frame_ready.set()
         if kind in {"course", "message_open", "notification"}:
@@ -853,6 +1017,7 @@ class Bridge:
     def search_people(self, query):
         return self._section_operation("people_search", self.client.search_people, query)
 
+    @_protect_inflight
     def send_to_user(self, user_id, body):
         return self._section_operation("direct_message", self.client.send_to_user, user_id, body)
 
@@ -872,6 +1037,7 @@ class Bridge:
             logger.exception("messages_thread_failed type=%s", type(error).__name__)
             return {"ok": False, "error": str(error) if isinstance(error, SDOError) else "Не удалось загрузить переписку"}
 
+    @_protect_inflight
     def send_message(self, conversation_id: int, text: str):
         try:
             with self._lock.hold():
@@ -909,24 +1075,12 @@ class Bridge:
         return {"ok": True}
 
     def settings(self):
-        try:
-            theme = APPEARANCE_FILE.read_text(encoding="ascii").strip()
-        except (OSError, UnicodeError):
-            theme = DEFAULT_APPEARANCE
-        return {"nativeDrag": os.name != "nt", "autostart": self._autostart_enabled(), "sounds": ENABLED_SOUNDS.is_file(),
-                "theme": theme if theme in APPEARANCES else DEFAULT_APPEARANCE}
+        return {"nativeDrag": os.name != "nt", "maximized": self._maximized, "autostart": self._autostart_enabled(), "sounds": ENABLED_SOUNDS.is_file(),
+                "theme": read_theme(APPEARANCE_FILE)}
 
     def set_appearance(self, theme):
-        if not isinstance(theme, str) or theme not in APPEARANCES:
-            return {"ok": False}
-        try:
-            with self._lock.hold():
-                temp = APPEARANCE_FILE.with_suffix(".tmp")
-                temp.write_text(theme, encoding="ascii")
-                temp.replace(APPEARANCE_FILE)
-            return {"ok": True}
-        except OSError:
-            return {"ok": False}
+        with self._lock.hold():
+            return {"ok": write_theme(APPEARANCE_FILE, theme)}
 
     def set_notification_sounds(self, enabled: bool):
         try:

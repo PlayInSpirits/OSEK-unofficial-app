@@ -4,14 +4,14 @@ import json
 import re
 from copy import copy
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 from uuid import uuid4
 
 import pypdfium2
 from bs4 import BeautifulSoup
 from requests_toolbelt.multipart.encoder import MultipartEncoder
 
-from ..client import SDOError, safe_url
+from ..client import SDOError, SDONotFound, safe_url
 from ..diagnostic_log import logger
 from .quiz_pages import ATTEMPT, page_info
 
@@ -80,11 +80,20 @@ def answer_caption(labels, row, project, url):
     return number, [project(tag, url) for tag in captions]
 
 
+class QuizFinishNotFound(SDOError):
+    """POST was already issued; only reconcile by reading this student's exact attempt."""
+
+    def __init__(self, source, attempt, module, response=None):
+        super().__init__("СДО не подтвердила состояние попытки. Повторно ничего не отправлено.")
+        self.source, self.attempt, self.module, self.response = source, attempt, module, response
+
+
 class ActivityForms:
     def __init__(self, client):
         self.client = client
         self.pending = {}
         self._attempts = {}
+        self._quiz_modules = {}
 
     def attempt(self, token):
         if token not in self._attempts:
@@ -180,6 +189,20 @@ class ActivityForms:
                 groups.append({"content": project(question, url) if question else "", "widgets": widgets, "question": bool(questions)})
             token = uuid4().hex
             self.pending[token] = (url, action, hidden, upload, allowed, buttons)
+            if path == "/mod/quiz/processattempt.php":
+                cmid = parse_qs(urlparse(url).query).get("cmid", [""])[0]
+                if not cmid.isdecimal():
+                    for anchor in soup.select(".breadcrumb a[href], #page-navbar a[href]"):
+                        try:
+                            target = urlparse(safe_url(urljoin(url, anchor["href"])))
+                        except (ValueError, SDOError):
+                            continue
+                        if target.path == "/mod/quiz/view.php":
+                            cmid = parse_qs(target.query).get("id", [""])[0]
+                            if cmid.isdecimal():
+                                break
+                if cmid.isdecimal():
+                    self._quiz_modules[token] = cmid
             if questions and urlparse(url).path == ATTEMPT:
                 try:
                     info = page_info(soup, url)
@@ -190,6 +213,7 @@ class ActivityForms:
                 oldest = next(iter(self.pending))
                 del self.pending[oldest]
                 self._attempts.pop(oldest, None)
+                self._quiz_modules.pop(oldest, None)
             selected_files = []
             if upload:
                 listing = upload.get("list")
@@ -285,6 +309,7 @@ class ActivityForms:
         if paths:
             self.validate_files(token, paths)
         self._attempts.pop(token, None)
+        module = self._quiz_modules.pop(token, "")
         entry = self.pending.pop(token, None)
         if not entry:
             raise SDOError("Форма устарела. Откройте её заново.")
@@ -305,10 +330,23 @@ class ActivityForms:
             for path in paths:
                 self._upload(Path(path), upload, hidden["sesskey"])
                 logger.info("attachment_upload_ack")
-        _, name, value = buttons[button]
+        label, name, value = buttons[button]
         if name:
             fields[name] = value
-        response = self.client._request("POST", action, data=fields)
+        source = urlparse(url)
+        query_attempt = parse_qs(source.query).get("attempt", [""])[0]
+        attempt = hidden.get("attempt") or query_attempt
+        finishing = (urlparse(action).path == "/mod/quiz/processattempt.php"
+                     and source.path in (ATTEMPT, "/mod/quiz/summary.php")
+                     and attempt.isdecimal() and (not query_attempt or query_attempt == attempt)
+                     and (fields.get("finishattempt") == "1"
+                          or re.search(r"закончить попытку|завершить|отправить всё|finish attempt|submit all", label, re.I)))
+        try:
+            response = self.client._request("POST", action, data=fields)
+        except SDONotFound:
+            if finishing:
+                raise QuizFinishNotFound(url, attempt, module) from None
+            raise
         soup = BeautifulSoup(response.text, "html.parser")
         error = soup.select_one("#region-main .alert-danger, #region-main .error, #region-main .invalid-feedback:not([hidden])")
         if error and error.get_text(" ", strip=True):
@@ -317,7 +355,12 @@ class ActivityForms:
             raise SDOError("СДО не подтвердила действие. Проверьте состояние задания перед повтором.")
         if upload and paths:
             logger.info("attachment_check_start")
-            verified = self.client._get(url)
+            try:
+                verified = self.client._get(url)
+            except SDONotFound:
+                if finishing:
+                    raise QuizFinishNotFound(url, attempt, module, response=response) from None
+                raise
             checked = BeautifulSoup(verified, "html.parser")
             evidence = checked.select_one("#region-main")
             text = [evidence.get_text(" ", strip=True)] if evidence else []

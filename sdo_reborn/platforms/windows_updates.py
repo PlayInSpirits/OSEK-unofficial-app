@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
-import re
 import shutil
 import stat
 import subprocess
@@ -13,16 +12,15 @@ import sys
 import tempfile
 import time
 from pathlib import Path, PurePosixPath
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 import requests
 
+from .. import release_catalog
 from ..diagnostic_log import LOG_DIR, logger
+from ..update_journal import acknowledge_launch
 from .native import application_executable
 
-REPO = "PlayInSpirits/OSEK-unofficial-app"
-RELEASE_TAG = re.compile(r"OSEK-v((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?)")
-DIGEST = re.compile(r"sha256:([a-f0-9]{64})")
 BUNDLE_NAME = "ОСЭК-Remastered"
 MAX_ARCHIVE = 512 * 1024 * 1024
 MAX_BUNDLE = 1280 * 1024 * 1024
@@ -33,53 +31,8 @@ class UpdateError(Exception):
     """A failure suitable for the update interface."""
 
 
-def _version(value):
-    parts = str(value).split('.')
-    if not 2 <= len(parts) <= 3 or any(not part.isdecimal() for part in parts):
-        raise ValueError('Invalid app version')
-    return tuple(int(part) for part in parts) + (0,) * (3 - len(parts))
-
-
 def check_release(installed):
-    try:
-        with requests.get(f"https://api.github.com/repos/{REPO}/releases", params={"per_page": 100},
-                          headers={"Accept": "application/vnd.github+json"}, timeout=(4, 8)) as response:
-            response.raise_for_status()
-            releases = response.json()
-        available = _version(installed)
-    except (requests.RequestException, ValueError) as error:
-        logger.warning("release_check_failed type=%s", type(error).__name__)
-        return {"ok": False, "error": "Не удалось проверить обновления. Повторите попытку."}
-    if not isinstance(releases, list):
-        return {"ok": False}
-    result = {"ok": True}
-    for release in releases:
-        if not isinstance(release, dict) or release.get('draft') or release.get('prerelease'):
-            continue
-        match = RELEASE_TAG.fullmatch(release.get('tag_name') or '')
-        if not match or _version(match[1]) <= available:
-            continue
-        raw = match[1]
-        assets = release.get('assets')
-        if not isinstance(assets, list):
-            continue
-        archive = next((asset for asset in assets if isinstance(asset, dict)
-                        and asset.get('name') == f'OSEK-Windows-v{raw}.zip'
-                        and asset.get('state') == 'uploaded'), None)
-        if archive is None:
-            continue
-        digest = DIGEST.fullmatch(archive.get('digest') or '')
-        size = archive.get('size')
-        if digest is None or type(size) is not int or not 0 < size <= MAX_ARCHIVE:
-            continue
-        available = _version(raw)
-        tag = match[0]
-        result = {'ok': True, 'version': '.'.join(map(str, available)), 'tag': tag,
-                  'name': release.get('name') or tag,
-                  'url': f'https://github.com/{REPO}/releases/tag/{tag}',
-                  'asset': f'https://github.com/{REPO}/releases/download/{tag}/{archive["name"]}',
-                  'sha256': digest[1], 'size': size}
-    return result
+    return release_catalog.check_release(installed, "windows")
 
 
 def download_bundle(release, archive: Path, on_progress):
@@ -88,10 +41,13 @@ def download_bundle(release, archive: Path, on_progress):
         raise UpdateError("GitHub не предоставил корректную контрольную сумму или размер архива.")
     digest = hashlib.sha256()
     received = 0
+    deadline = time.monotonic() + 180
     with requests.get(release["asset"], stream=True, timeout=(7, 25)) as response:
         response.raise_for_status()
         with archive.open("xb") as output:
             for chunk in response.iter_content(128 * 1024):
+                if time.monotonic() > deadline:
+                    raise UpdateError("Истекло время скачивания.")
                 received += len(chunk)
                 if received > size:
                     raise UpdateError("Размер архива отличается от указанного GitHub.")
@@ -171,26 +127,22 @@ def start_installer(executable: Path, script: Path, stage: Path):
     raise UpdateError("Не удалось запустить установщик. Приложение осталось открытым.")
 
 
-def acknowledge_restart(executable: Path):
-    ready = os.environ.pop("OSEK_UPDATE_READY", "")
-    if not ready:
-        return
-    marker = Path(ready).resolve()
-    if (marker.name == "ready" and marker.parent.name.startswith(".osek-update-")
-        and marker.parent.parent == executable.resolve().parent and marker.parent.is_dir()):
-        try:
-            marker.touch()
-        except OSError:
-            logger.warning("update_restart_ack_failed")
-
-
 def _cached_archive(release):
     return LOG_DIR / 'updates' / f"{release['tag']}.zip"
 
 
 def _verified_archive(release, path):
-    return (path.is_file() and path.stat().st_size == release['size']
-            and hashlib.sha256(path.read_bytes()).hexdigest() == release['sha256'])
+    if not path.is_file() or path.stat().st_size != release["size"]:
+        return False
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest() == release["sha256"]
+
+
+def verified_cached(release):
+    try:
+        return _verified_archive(release, _cached_archive(release))
+    except OSError:
+        return False
 
 
 def download_release(release):
@@ -228,7 +180,7 @@ def install_release(release):
         script = Path(sys.executable).parent / 'sdo_reborn/install_update.ps1'
         start_installer(executable, script, stage)
         return {'ok': True}
-    except (OSError, ValueError, UpdateError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, BadZipFile, UpdateError, subprocess.SubprocessError) as error:
         if stage is not None:
             shutil.rmtree(stage, ignore_errors=True)
         logger.warning('release_install_failed type=%s', type(error).__name__)
@@ -243,4 +195,4 @@ def update_error():
 
 
 def confirm_update_started():
-    acknowledge_restart(application_executable())
+    return acknowledge_launch(application_executable(), "windows")

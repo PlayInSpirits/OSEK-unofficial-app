@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
 from bs4 import BeautifulSoup
 from bs4.element import NavigableString
 
-from .activity_forms import UPLOAD_MODULES, ActivityForms
+from .activity_forms import UPLOAD_MODULES, ActivityForms, QuizFinishNotFound
 from .client import SDOError, parse_events, safe_url
 from .library import LIBRARY_HOST, WebinarLibrary, public_url
 from .platforms import content_cache
@@ -49,6 +49,10 @@ SCHEDULE_STYLES = {"backwhite", "backgray"}
 INLINE_IMAGE = re.compile(r"data:image/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=\r\n]+")
 
 
+class NoBookPages(SDOError):
+    """An electronic book contains no downloadable PDF or page images."""
+
+
 def quiz_history_table(soup):
     for table in soup.select("#region-main table"):
         headers = [cell.get_text(" ", strip=True).casefold() for cell in table.select("th")]
@@ -56,6 +60,42 @@ def quiz_history_table(soup):
                 or ("попытка" in headers and "состояние" in headers
                     and any(label.startswith(("баллы", "оценка")) for label in headers))):
             return table
+    return None
+
+
+def _quiz_closed(value):
+    # Positive state only; an available attempt/review link alone proves nothing.
+    return bool(re.match(r"^(?:finished|completed|заверш[её]н(?:а|о)?)(?=$|[\s.,:;])", value.strip(), re.I))
+
+
+def _verified_finish(response, context):
+    url = urlparse(safe_url(response.url))
+    query = parse_qs(url.query)
+    soup = BeautifulSoup(response.text, "html.parser")
+    if url.path == "/mod/quiz/review.php" and query.get("attempt") == [context.attempt]:
+        for row in soup.select("#region-main table.quizreviewsummary tr, #region-main table.generaltable tr"):
+            key, val = row.find("th"), row.find("td")
+            if key and val and key.get_text(" ", strip=True).strip(":").casefold() in {"состояние", "статус", "state", "status"}:
+                if _quiz_closed(val.get_text(" ", strip=True)):
+                    return soup
+    if not context.module or url.path != "/mod/quiz/view.php" or query.get("id") != [context.module]:
+        return None
+    history = quiz_history_table(soup)
+    rows = history.select("tr") if history else []
+    heads = [x.get_text(" ", strip=True).casefold() for x in rows[0].find_all(["th", "td"], recursive=False)] if rows else []
+    state = next((i for i, h in enumerate(heads) if h in {"состояние", "статус", "state", "status"}), None)
+    if state is not None:
+        for row in rows[1:]:
+            cols = row.find_all(["th", "td"], recursive=False)
+            if len(cols) <= state or not _quiz_closed(cols[state].get_text(" ", strip=True)):
+                continue
+            for link in row.select("a[href]"):
+                try:
+                    dest = urlparse(safe_url(urljoin(response.url, link["href"])))
+                except (SDOError, ValueError):
+                    continue
+                if dest.path == "/mod/quiz/review.php" and parse_qs(dest.query).get("attempt") == [context.attempt]:
+                    return soup
     return None
 
 
@@ -298,17 +338,58 @@ class StudentSections:
             self.forms.validate_files(token, paths)
         return limit
 
-    def curriculum(self, program):
+    def curriculum(self, program, refresh=False):
         cached = self._curriculum.get(program)
-        if cached and time.monotonic() - cached[0] < 120:
+        if not refresh and cached and time.monotonic() - cached[0] < 120:
             return cached[1]
-        items = self.client.curriculum(program)
+        from .curriculum import CurriculumRows
+        try:
+            items = self.client.curriculum(program)
+        except SDOError:
+            if not cached or not any("semester" in row for row in cached[1]):
+                raise
+            items = CurriculumRows()
+        if isinstance(items, CurriculumRows) and not items.complete and cached:
+            # Previously seen incomplete semesters remain visible as stale, never actionable.
+            states = {s["semester"]: s["status"] for s in items.semesters}
+            observed = {(row.get("semester"),row.get("title")) for row in items}
+            for previous in cached[1]:
+                semester = previous.get("semester")
+                if (semester is None or states.get(semester) in {"loaded", "locked", "empty"}
+                        or (semester, previous.get("title")) in observed):
+                    continue
+                items.append(dict(previous, accessible=False, readOnly=False, url="", course_id="", stale=True))
         self._curriculum[program] = (time.monotonic(), items)
         return items
 
-    def _course_data(self, url, refresh=False):
+    def require_curriculum_course(self, url, *, recheck=False):
+        # The enrollment/dashboard roster and client-supplied course IDs are never
+        # an authorization source. Only match the *exact* URL the curriculum offered.
+        candidate = safe_url(url)
+        for program in self.programs():
+            try:
+                rows = self.curriculum(program["id"])
+            except SDOError:
+                continue
+            def matches(row):
+                return row.get("accessible") is True and not row.get("stale") and row.get("url") == candidate
+            found = next((row for row in rows if matches(row)), None)
+            if found:
+                if recheck:
+                    # For a deliberate open, reconfirm before fetching even when a
+                    # previous progress read cached permission inside the TTL.
+                    fresh = self.curriculum(program["id"], refresh=True)
+                    found = next((row for row in fresh if matches(row)), None)
+                if found:
+                    return found
+        raise SDOError("Учебный план не подтвердил доступ к этому предмету. Обновите список курсов.")
+
+    def _course_data(self, url, refresh=False, *, opening=False):
+        grant = self.require_curriculum_course(url, recheck=opening)
+        url = grant["url"]
+        readonly = grant.get("readOnly") is True
         cached = self._courses.get(url)
-        if not refresh and cached and time.monotonic() - cached[0] < 90:
+        if not refresh and cached and bool(cached[1].get("readOnly")) == readonly and time.monotonic() - cached[0] < 90:
             return cached[1]
         html = self.client._get(url)
         items = self.client.topics(url, html)
@@ -319,7 +400,12 @@ class StudentSections:
         )
         overview = [project_content(node, url) for node in lead if node.get_text(strip=True)]
         tracked = [item["completed"] for item in items if item.get("completed") is not None]
-        data = {"items": items, "overview": overview,
+        if readonly:
+            # Show titles/grade only; a viewable historical course is not permission
+            # to initiate a new test or submission from this client.
+            items = [dict(item, url="") for item in items]
+            overview = [{"tag": "p", "attrs": {}, "children": [node.get_text(" ", strip=True)]} for node in lead]
+        data = {"items": items, "overview": overview, "readOnly": readonly,
                 "progress": {"completed": sum(tracked), "total": len(tracked)}}
         self._courses[url] = (time.monotonic(), data)
         if len(self._courses) > 50:
@@ -330,7 +416,7 @@ class StudentSections:
         return self._course_data(url, refresh=refresh)["progress"]
 
     def course(self, url):
-        return self._course_data(url, refresh=True)
+        return self._course_data(url, refresh=True, opening=True)
 
     def recordings(self, page, title):
         return self.library.catalog(self._home(), page, title)
@@ -429,9 +515,14 @@ class StudentSections:
                         {"tag": "h2", "attrs": {}, "children": ["История попыток"]},
                         project_content(table, view_url),
                     ]})
+        instructions = ""
+        if module in UPLOAD_MODULES:
+            from .assignment_material import assignment_instructions
+            instructions = assignment_instructions(soup, url)
         return {
             "title": title.get_text(" ", strip=True) if title else "",
             "blocks": blocks, "forms": forms, "url": url,
+            **({"assignmentInstructions": instructions} if instructions else {}),
             "quizReviewUrl": review_link,
             "quizRetry": history is not None,
             "notice": "СДО не предоставила поддерживаемую форму для этого экрана." if interactive and not submission_visible and not forms and not quiz_review and history is None else "",
@@ -445,7 +536,43 @@ class StudentSections:
         return read_other_pages(self.client, info, groups, parse_forms)
 
     def submit_activity(self, token, button, values, paths):
-        url, soup = self.forms.submit(token, button, values, paths)
+        try:
+            url, soup = self.forms.submit(token, button, values, paths)
+        except QuizFinishNotFound as context:
+            # GET-only reconciliation. Do not retry POST or the upload, even after 404.
+            lookups = [context.source]
+            if context.module:
+                lookups.append(safe_url("/mod/quiz/view.php?id=" + context.module))
+            else:
+                # The review endpoint uses the same session and enforces Moodle review permissions.
+                # Only request the exact attempt ID from this user's bound form.
+                lookups.append(safe_url("/mod/quiz/review.php?attempt=" + context.attempt))
+            seen = set()
+            for source in ([None] if context.response is not None else []) + lookups:
+                try:
+                    response = context.response if source is None else self.client._authenticated_response(source)
+                    if response.url in seen or not self.client._logged_in(response.text):
+                        continue
+                    seen.add(response.url)
+                    soup = _verified_finish(response, context)
+                    if soup is None:
+                        continue
+                except SDOError:
+                    continue
+                try:
+                    material = self._material(response.url, soup)
+                except SDOError:
+                    # Even a new Moodle result layout must not undo positive status evidence.
+                    material = {"title": "Результат попытки", "url": response.url, "forms": [],
+                                "blocks": [{"tag": "p", "attrs": {}, "children": ["Попытка завершена."]}]}
+                # Preserve the validated state but don't claim unverified attachment delivery.
+                material["notice"] = "Попытка завершена." + (
+                    " Проверьте вложение в истории попытки: сохранение файла отдельно не подтверждено."
+                    if paths else "")
+                material["attemptCompleted"] = True
+                return material
+            raise SDOError("После отправки СДО вернула HTTP 404. Статус этой попытки подтвердить не удалось. "
+                           "Проверьте историю попыток. Повторной отправки не было.") from None
         return self._material(url, soup)
 
     def _home(self):
@@ -502,7 +629,7 @@ class StudentSections:
                     break
             blocks.extend(project_content(image, url) for image in pages)
             if not blocks:
-                raise SDOError("СДО не вернула страницы электронной книги")
+                raise NoBookPages("СДО не вернула страницы электронной книги")
             return blocks
         blocks = soup.select(SECTION_SELECTORS["material"])
         blocks = [block for block in blocks if not block.find_parent(attrs={"role": "main"})]

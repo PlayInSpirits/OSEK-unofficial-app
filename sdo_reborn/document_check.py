@@ -33,6 +33,33 @@ def stamp(stat):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
+def docx_body_text(source, xml_limit):
+    """Visible body paragraphs and table cells only, without revision history/metadata."""
+    try:
+        with ZipFile(source) as archive:
+            info = archive.getinfo("word/document.xml")
+            if info.file_size > xml_limit or info.flag_bits & 1:
+                raise DocumentError("DOCX слишком большой или защищён паролем.")
+            with archive.open(info) as stream:
+                xml = stream.read(xml_limit + 1)
+        if len(xml) > xml_limit or re.search(br"<!\s*(?:DOCTYPE|ENTITY)", xml.replace(b"\x00", b""), re.I):
+            raise DocumentError("DOCX содержит неподдерживаемую разметку.")
+        body = ElementTree.fromstring(xml).find(WORD_NS + "body")
+        if body is None:
+            raise DocumentError("В документе DOCX нет основного текста.")
+        for parent in body.iter():
+            for child in list(parent):
+                if (child.tag in {WORD_NS + "del", WORD_NS + "moveFrom"} or
+                        child.tag == WORD_NS + "r" and child.find(WORD_NS + "rPr/" + WORD_NS + "vanish") is not None):
+                    parent.remove(child)
+        return "\n".join("".join(
+            (node.text or "") if node.tag == WORD_NS + "t" else "\t" if node.tag == WORD_NS + "tab" else "\n"
+            for node in para.iter() if node.tag in {WORD_NS + "t", WORD_NS + "br", WORD_NS + "tab"}
+        ) for para in body.iter(WORD_NS + "p"))
+    except (BadZipFile, KeyError, ElementTree.ParseError, RuntimeError, NotImplementedError, OSError):
+        raise DocumentError("Не удалось прочитать документ DOCX.") from None
+
+
 def read_document(filename):
     path = Path(filename).resolve(strict=True)
     before = path.stat()
@@ -54,21 +81,7 @@ def read_document(filename):
             except UnicodeDecodeError:
                 parts = (raw.decode("cp1251"),)
     elif ext == ".docx":
-        try:
-            with ZipFile(path) as archive:
-                info = archive.getinfo("word/document.xml")
-                if info.file_size > MAX_TEXT * 8:
-                    raise DocumentError("Разметка DOCX превышает предел локальной проверки.")
-                xml = archive.read(info)
-            if re.search(br"<!\s*(?:DOCTYPE|ENTITY)", xml, re.IGNORECASE):
-                raise DocumentError("DOCX содержит неподдерживаемую разметку.")
-            tree = ElementTree.fromstring(xml)
-            parts = ("\n".join(
-                "".join(node.text or "" for node in paragraph.iter(WORD_NS + "t"))
-                for paragraph in tree.iter(WORD_NS + "p")
-            ),)
-        except (BadZipFile, KeyError, ElementTree.ParseError):
-            raise DocumentError("Не удалось прочитать документ DOCX.") from None
+        parts = (docx_body_text(path, MAX_TEXT * 8),)
     elif paginated:
         pages = []
         length = 0

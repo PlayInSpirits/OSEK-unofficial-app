@@ -147,11 +147,11 @@ class StudyAI:
             self.cooldown_until[cooldown] = 0
             raise
 
-    def assignment(self, key, context, pdf):
+    def assignment(self, key, context, materials):
         if not self.lock.acquire(False):
             raise AIError("Другой запрос ещё выполняется.")
         try:
-            return self._timed_request(key, "assignment", (context, pdf))
+            return self._timed_request(key, "assignment", (context, materials))
         finally:
             self.lock.release()
 
@@ -261,12 +261,13 @@ class StudyAI:
                 "Для multiple=false укажи не более одного варианта. При сомнении укажи пустой optionIds.",
                 json.dumps(payload, ensure_ascii=False), 12000))
         if kind == "assignment":
-            context, pdf = payload
+            context, materials = payload
+            files = materials if isinstance(materials, list) else [materials] if materials is not None else []
             from .platforms.assignment_doc import PROMPT, TABLE_PROMPT, needs_tables
 
             prompt = TABLE_PROMPT if needs_tables(context.get("assignment", "")) else PROMPT
             return json.loads(call(prompt, json.dumps(context, ensure_ascii=False), 9500,
-                                   attachments=[("material", context["topic"], [pdf])] if pdf is not None else None))
+                                   attachments=[("material", context["topic"], files)] if files else None))
         if kind == "pdf_topics":
             return json.loads(call(PDF_PROMPT, "Подготовь конспекты на русском.", 32000, attachments=payload))
         text = payload["text"]
