@@ -802,7 +802,14 @@ class Bridge:
                        "assignment": instructions}
             if essay:
                 context = {"topic": title, "assignment": instructions}
-            tasks = self._study_ai.assignment(config["key"], context, materials)
+            try:
+                tasks = self._study_ai.assignment(config["key"], context, materials)
+            except TimeoutError:
+                raise AIError("Gemini не успел ответить. Попробуйте ещё раз.")
+            except OSError as error:
+                if "Timeout" in type(error).__name__:
+                    raise AIError("Gemini не успел ответить. Попробуйте ещё раз.")
+                raise AIError("Не удалось связаться с Gemini. Проверьте интернет и попробуйте ещё раз.")
             numbered = set(re.findall(r"(?im)(?:^|\n)\s*задание\s*№?\s*(\d+)\s*[.):—-]", instructions))
             wants_tables = requires_tables(instructions)
             valid_tasks = isinstance(tasks, list) and 1 <= len(tasks) <= 30 and (

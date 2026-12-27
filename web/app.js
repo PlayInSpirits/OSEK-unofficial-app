@@ -823,15 +823,19 @@ async function generateSectionSummaries(topics, updateStatus) {
       lookupError ||= error.message;
     }
   }
-  if (!missing.length && !saved.size) return {ok: false, error: lookupError || 'В разделе нет доступного текста или PDF.'};
+  if (!missing.length && !saved.size) {
+    playInterfaceSound('error');
+    return {ok: false, error: lookupError || 'В разделе нет доступного текста или PDF.'};
+  }
   let generated = {ok: true, data: []};
   if (missing.length) {
     generated = await withElapsedTime(updateStatus, 'Gemini готовит конспект',
       () => api.study_pdf_topics(missing, 'generate'));
   }
-  if (!generated.ok) return generated;
+  if (!generated.ok) { playInterfaceSound('error'); return generated; }
   if (generated.data.some(item => item.markdown)) playInterfaceSound('ready');
   const count = saved.size + generated.data.filter(item => item.markdown).length;
+  if (!count) playInterfaceSound('error');
   const warning = [lookupError, ...generated.data.map(item => item.warning)].filter(Boolean).join(' ');
   const notice = [`PDF-конспекты доступны: ${count} из ${topics.length}.`, warning].filter(Boolean).join(' ');
   return {ok: count > 0, data: count === topics.length, error: warning || 'Gemini не смог прочитать материалы.', notice};
@@ -1366,6 +1370,7 @@ function addStudyButton(parent, title, request, apply, isQuestion = false) {
       apply(result.data);
       status.textContent = result.notice || (result.cached ? 'Сохранённая рекомендация ИИ' : 'Рекомендация ИИ');
     } catch (error) {
+      if (account === accountVersion) playInterfaceSound('error');
       status.textContent = error.message;
     } finally {
       if (isQuestion) {
@@ -1563,6 +1568,7 @@ function assignmentDraftButton(reading, status, essayForm, output, rules) {
           (/\.zip/i.test(rules) ? 'Упакуйте PDF в ZIP.' : 'Сократите документ перед отправкой.');
       }
     } catch (error) {
+      if (account === accountVersion) playInterfaceSound('error');
       status.textContent = error.message;
     } finally {
       activityRequests -= 1;notifyStudyLane();
