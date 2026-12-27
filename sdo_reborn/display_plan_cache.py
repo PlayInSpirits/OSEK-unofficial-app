@@ -150,6 +150,105 @@ def presentation(value, programs, previous=None):
     return {"schema":1,"plans":list(plans.values())} if plans else None
 
 
+def _safe_avatar(value):
+    if not isinstance(value, str) or not value or len(value) > 512 or any(ord(c) < 33 or ord(c) == 127 for c in value):
+        return ""
+    try:
+        parsed = urlsplit(value)
+        fields = parse_qs(parsed.query, keep_blank_values=True)
+    except ValueError:
+        return ""
+    if (parsed.scheme != "https" or parsed.netloc != "sdo.i-spo.ru" or parsed.fragment
+            or not parsed.path.startswith(("/pluginfile.php/", "/theme/"))
+            or set(fields) - {"rev"}
+            or any(len(v) != 1 or not re.fullmatch(r"\d{1,16}", v[0]) for v in fields.values())):
+        return ""
+    return value
+
+
+def synced_teachers(value, programs, previous=None):
+    """Account-scoped teacher directory derived from the student's own curriculum."""
+    if not isinstance(programs, list):
+        return None
+    allowed = {str(p["id"]) for p in programs if isinstance(p, dict) and type(p.get("id")) in (str, int) and ID.fullmatch(str(p["id"]))}
+    if not allowed:
+        return None
+
+    def parse(raw_obj):
+        if (not isinstance(raw_obj, dict) or type(raw_obj.get("schema")) is not int
+                or raw_obj["schema"] != 1 or not isinstance(raw_obj.get("items"), list)
+                or len(raw_obj["items"]) > 300):
+            return None
+        parsed = {}
+        for entry in raw_obj["items"]:
+            if not isinstance(entry, dict):
+                continue
+            uid = entry.get("userId")
+            name = entry.get("name")
+            if not isinstance(uid, str) or not ID.fullmatch(uid) or not _text(name, 160, required=True):
+                continue
+            profile_url = saved_link(entry.get("profileUrl"), "teacher", uid)
+            if not profile_url:
+                continue
+            raw_programs = entry.get("programs")
+            if not isinstance(raw_programs, list):
+                continue
+            progs = []
+            for pid in raw_programs:
+                if isinstance(pid, str) and pid in allowed and pid not in progs:
+                    progs.append(pid)
+            if not progs:
+                continue
+            raw_subjects = entry.get("subjects")
+            subjects = []
+            if isinstance(raw_subjects, list):
+                for subject in raw_subjects:
+                    if _text(subject, 200, required=True):
+                        cleaned = subject.strip()
+                        if cleaned not in subjects:
+                            subjects.append(cleaned)
+                            if len(subjects) >= 30:
+                                break
+            item = {
+                "userId": uid,
+                "name": name.strip(),
+                "profileUrl": profile_url,
+                "subjects": subjects,
+                "programs": progs,
+            }
+            avatar = _safe_avatar(entry.get("avatar"))
+            if avatar:
+                item["avatar"] = avatar
+            parsed[uid] = item
+        return parsed
+
+    prev_map = parse(previous) or {}
+    incoming_map = parse(value)
+    if incoming_map is None:
+        merged = prev_map
+    elif value.get("complete") is True:
+        merged = incoming_map
+    else:
+        merged = {uid: {**item, "subjects": list(item["subjects"]), "programs": list(item["programs"])}
+                  for uid, item in prev_map.items()}
+        for uid, item in incoming_map.items():
+            if uid in merged:
+                existing = merged[uid]
+                existing["name"] = item["name"]
+                existing["profileUrl"] = item["profileUrl"]
+                if item.get("avatar"):
+                    existing["avatar"] = item["avatar"]
+                for subject in item["subjects"]:
+                    if subject not in existing["subjects"] and len(existing["subjects"]) < 30:
+                        existing["subjects"].append(subject)
+                for pid in item["programs"]:
+                    if pid not in existing["programs"]:
+                        existing["programs"].append(pid)
+            else:
+                merged[uid] = item
+    return {"schema": 1, "items": list(merged.values())} if merged else None
+
+
 def private_parent(path, create=False):
     if create:path.mkdir(mode=0o700,parents=True,exist_ok=True)
     s=path.lstat()

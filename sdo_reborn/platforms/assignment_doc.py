@@ -24,6 +24,13 @@ def needs_tables(instructions):
     return bool(re.search(r"\bтаблиц[а-яё]*\b", instructions, re.IGNORECASE))
 
 
+def requires_tables(instructions):
+    return bool(re.search(
+        r"(?:(?:заполн\w*|состав\w*|оформ\w*|постро\w*|нарису\w*|внесит\w*|представ\w*)\s+(?:\S+\s+){0,3}таблиц[а-яё]*|в\s+виде\s+таблиц[а-яё]*)",
+        instructions, re.IGNORECASE,
+    ))
+
+
 # Правила для работы с таблицами. Схема ответа общая с отрисовкой DOCX ниже.
 TABLE_PROMPT = PROMPT + (
     " Внутри работы добавляй tables только к тем заданиям, где нужны таблицы. "

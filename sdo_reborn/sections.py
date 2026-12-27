@@ -127,6 +127,27 @@ def quiz_start_details(soup):
     return details
 
 
+def quiz_time_left(soup):
+    for script in soup.find_all("script"):
+        source = script.get_text()
+        match = re.search(r"(?:M\.mod_quiz\.)?timer\.init\s*\([^,]+,\s*(\d+)", source)
+        if match:
+            seconds = int(match.group(1))
+            if seconds > 0:
+                return seconds
+    node = soup.select_one("#quiz-time-left")
+    if node:
+        parts = re.fullmatch(r"\s*(?:(\d+):)?(\d{1,2}):(\d{2})\s*", node.get_text(" ", strip=True))
+        if parts:
+            hours = int(parts.group(1) or 0)
+            minutes = int(parts.group(2))
+            seconds = int(parts.group(3))
+            total = hours * 3600 + minutes * 60 + seconds
+            if total > 0:
+                return total
+    return 0
+
+
 def quiz_verdict(soup):
     for line in soup.select("#region-main .quizgrade, #region-main .feedback, #region-main p, #region-main td"):
         status = line.get_text(" ", strip=True)
@@ -303,6 +324,7 @@ class StudentSections:
         self.home = None
         self._courses = {}
         self._quiz_rules = {}
+        self._assign_rules = {}
         self._curriculum = {}
         self._programs = None
         self.calendar_html = ""
@@ -653,9 +675,21 @@ class StudentSections:
         blocks = self._material_blocks(soup, url, allow_empty=bool(forms))
         submission_visible = False
         if module in UPLOAD_MODULES:
-            submission_visible = bool(soup.select_one("#region-main .submissionstatussubmitted")) or any(
-                re.search(r"ответ на задание|ответ в виде файла|file submissions?", row.get_text(" ", strip=True), re.IGNORECASE)
-                and row.select_one("a[href]")
+            submission_visible = bool(soup.select_one(
+                "#region-main .submissionstatussubmitted, #region-main .submissionstatusdraft, "
+                "#region-main .submissiongraded, #region-main .feedbacktable"
+            )) or any(
+                (
+                    re.search(r"ответ на задание|ответ в виде файла|file submissions?", row.get_text(" ", strip=True), re.IGNORECASE)
+                    and row.select_one("a[href]")
+                ) or (
+                    re.search(r"ответ в виде текста|online text", row.get_text(" ", strip=True), re.IGNORECASE)
+                    and (cell := row.find("td")) is not None and bool(cell.get_text(" ", strip=True))
+                ) or (
+                    re.search(r"состояние ответа|submission status", row.get_text(" ", strip=True), re.IGNORECASE)
+                    and (cell := row.find("td")) is not None
+                    and bool(re.search(r"отправлено|сдан|черновик|оценено|submitted|graded|draft", cell.get_text(" ", strip=True), re.IGNORECASE))
+                )
                 for row in soup.select("#region-main tr")
             )
             for form in soup.select("#region-main form[method='get'][action]"):
@@ -663,7 +697,7 @@ class StudentSections:
                 if action.path != f"/mod/{module}/view.php":
                     continue
                 fields = {field["name"]: field.get("value", "") for field in form.select("input[type='hidden'][name]")}
-                if fields.get("action") != "editsubmission":
+                if fields.get("action") not in {"editsubmission", "submit"}:
                     continue
                 button = form.select_one("button, input[type='submit']")
                 if button:
@@ -671,6 +705,26 @@ class StudentSections:
                     label = button.get_text(" ", strip=True) or button.get("value", "Редактировать ответ")
                     href = safe_url(urlunparse(action._replace(query=urlencode(fields))))
                     blocks.append({"tag": "a", "attrs": {"href": href}, "children": [label]})
+            module_id = parse_qs(urlparse(url).query).get("id", [""])[0]
+            action_param = parse_qs(urlparse(url).query).get("action", [""])[0]
+            rules = quiz_upload_rules(soup)
+            if module_id.isdigit() and rules:
+                self._assign_rules[f"{module}:{module_id}"] = rules
+            if any(form["upload"] for form in forms):
+                effective_rules = rules or (self._assign_rules.get(f"{module}:{module_id}", "") if module_id.isdigit() else "")
+                if not effective_rules and module_id.isdigit() and action_param == "editsubmission":
+                    try:
+                        view_url = safe_url(f"/mod/{module}/view.php?id={module_id}")
+                        parsed_rules = quiz_upload_rules(BeautifulSoup(self.client._get(view_url), "html.parser"))
+                        if parsed_rules:
+                            self._assign_rules[f"{module}:{module_id}"] = parsed_rules
+                            effective_rules = parsed_rules
+                    except SDOError:
+                        pass
+                if effective_rules:
+                    for form in forms:
+                        if form["upload"]:
+                            self.forms.set_upload_rules(form, effective_rules)
         interactive = module in UPLOAD_MODULES | {"quiz", "askquest", "forum"}
         path = urlparse(url).path
         if path == "/mod/quiz/view.php":
@@ -691,6 +745,48 @@ class StudentSections:
                     if form["upload"]:
                         self.forms.set_upload_rules(form, self._quiz_rules.get(module_id, ""))
         quiz_review = path == "/mod/quiz/review.php"
+        if path in {"/mod/quiz/summary.php", "/mod/quiz/view.php"}:
+            seen_hrefs = {
+                b.get("attrs", {}).get("href", "")
+                for b in blocks if isinstance(b, dict) and b.get("tag") == "a"
+            }
+            found_return = any(urlparse(h).path == "/mod/quiz/attempt.php" for h in seen_hrefs if h)
+            for form in soup.select("#region-main form[action]"):
+                action = urlparse(urljoin(url, form["action"]))
+                if action.path != "/mod/quiz/attempt.php":
+                    continue
+                if form.get("method", "get").lower() == "post" and form.select_one("input[name='sesskey']"):
+                    continue
+                params = {k: v[0] for k, v in parse_qs(action.query).items()
+                          if k in {"attempt", "cmid", "page"} and len(v) == 1 and v[0].isdecimal()}
+                for field in form.select("input[type='hidden'][name]"):
+                    key, val = field["name"], field.get("value", "")
+                    if key in {"attempt", "cmid", "page"} and val.isdecimal():
+                        params[key] = val
+                if "attempt" not in params:
+                    continue
+                try:
+                    href = safe_url(urlunparse(action._replace(query=urlencode(params), fragment="")))
+                except (SDOError, ValueError):
+                    continue
+                if href in seen_hrefs:
+                    continue
+                button = form.select_one("button, input[type='submit']")
+                label = (button.get_text(" ", strip=True) or button.get("value", "") if button else "") or "← Вернуться к попытке"
+                blocks.append({"tag": "a", "attrs": {"href": href}, "children": [label]})
+                seen_hrefs.add(href)
+                found_return = True
+            if path == "/mod/quiz/summary.php" and not found_return and forms:
+                query = parse_qs(urlparse(url).query)
+                attempt_id = query.get("attempt", [""])[0]
+                cmid_val = query.get("cmid", [""])[0]
+                if attempt_id.isdecimal():
+                    params = {"attempt": attempt_id}
+                    if cmid_val.isdecimal():
+                        params["cmid"] = cmid_val
+                    href = safe_url("/mod/quiz/attempt.php?" + urlencode(params))
+                    blocks.append({"tag": "a", "attrs": {"href": href}, "children": ["← Вернуться к попытке"]})
+        time_left = quiz_time_left(soup) if path in {"/mod/quiz/attempt.php", "/mod/quiz/summary.php"} else 0
         review_link = ""
         history = quiz_history_table(soup) if path == "/mod/quiz/view.php" else None
         if history is not None:
@@ -717,14 +813,34 @@ class StudentSections:
         if module in UPLOAD_MODULES:
             from .assignment_material import assignment_instructions
             instructions = assignment_instructions(soup, url)
+        course_ref = None
+        for anchor in soup.select(".breadcrumb a[href], #page-navbar a[href]"):
+            try:
+                candidate = safe_url(urljoin(url, anchor["href"]))
+            except (ValueError, SDOError):
+                continue
+            parsed_candidate = urlparse(candidate)
+            cid = parse_qs(parsed_candidate.query).get("id", [""])[0]
+            if parsed_candidate.path == "/course/view.php" and cid.isdecimal():
+                course_ref = {"title": anchor.get_text(" ", strip=True), "url": candidate}
+                break
         return {
             "title": title.get_text(" ", strip=True) if title else "",
             "blocks": blocks, "forms": forms, "url": url,
+            **({"course": course_ref} if course_ref else {}),
             **({"assignmentInstructions": instructions} if instructions else {}),
             "quizReviewUrl": review_link,
             "quizRetry": history is not None,
+            **({"quizTimeLeft": time_left} if time_left > 0 else {}),
             "notice": "СДО не предоставила поддерживаемую форму для этого экрана." if interactive and not submission_visible and not forms and not quiz_review and history is None else "",
         }
+
+    def jump_quiz_page(self, token, target_page, values):
+        url, soup = self.forms.jump_quiz_page(token, target_page, values)
+        return self._material(url, soup)
+
+    def delete_activity_file(self, token, filename):
+        return self.forms.delete_existing_file(token, filename)
 
     def quiz_pages(self, token):
         info, groups = self.forms.attempt(token)

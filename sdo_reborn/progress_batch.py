@@ -1,5 +1,4 @@
-"""Small, read-only waves of authorized progress measurements (not a general HTTP bridge)."""
-from concurrent.futures import ThreadPoolExecutor
+"""Sequential, read-only authorized progress measurements (not a general HTTP bridge)."""
 from email.utils import parsedate_to_datetime
 import re
 import threading
@@ -11,7 +10,7 @@ import requests
 from .client import SDOError, safe_url
 from .session_priority import STANDARD, BACKGROUND_GET_TIMEOUT, DeferredRead, deferred_result
 
-MAX_ITEMS = 3
+MAX_ITEMS = 1
 GRANT_TTL = 300  # display measurements only; opening course/teacher/material never uses a batch grant
 MAX_PAGE = 8 * 1024**2
 START_GAP = 0.5
@@ -160,7 +159,7 @@ def _measure(client, url, headers, wave):
 
 def measure_batch(bridge, items):
     if not isinstance(items,list) or not 1 <= len(items) <= MAX_ITEMS:
-        return {"ok":False,"error":"За один раз можно проверить от одного до трёх предметов"}
+        return {"ok":False,"error":"За один раз можно проверить один предмет"}
     order = []
     refresh = {}
     for item in items:
@@ -207,10 +206,8 @@ def measure_batch(bridge, items):
             if pending:
                 wave=_Wave(bridge._lock,client)
                 try:
-                    with ThreadPoolExecutor(max_workers=min(MAX_ITEMS,len(pending)),thread_name_prefix="osek-progress") as pool:
-                        futures={url:pool.submit(_measure,client,url,h,wave) for url,h in pending.items()}
-                        for url,f in futures.items():
-                            results[url]=f.result()
+                    for url,h in pending.items():
+                        results[url]=_measure(client,url,h,wave)
                 finally:
                     client._last_request=max(client._last_request,wave.last)
                 if wave.rate_delay:

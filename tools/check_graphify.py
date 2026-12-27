@@ -7,8 +7,7 @@ import json
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 # Check shipped code and UI sources even if a stale index omitted an entire file.
-ROOT_INPUTS = ('AGENTS.md', 'PROJECT_STATE.md', 'README.md', 'ИЗМЕНЕНИЯ.md',
-               'OSEK-notebook.md', 'run.py', 'requirements.txt', 'web/version.txt')
+ROOT_INPUTS = ('README.md', 'ИЗМЕНЕНИЯ.md', 'run.py', 'requirements.txt', 'web/version.txt')
 SOURCE_DIRS = ('sdo_reborn', 'rust/src', 'web', 'tools', 'server', 'tests', 'docs', 'diagnostics')
 SOURCE_EXTS = {'.py', '.rs', '.js', '.css', '.html', '.sh', '.ps1', '.md'}
 EXCLUDED = {'__pycache__', '.venv', 'node_modules', 'target', 'dist', 'build', 'graphify-out'}
@@ -55,7 +54,7 @@ def verify(root: Path) -> tuple[int, int, int]:
         fingerprint = hashlib.md5(p.read_bytes(), usedforsecurity=False).hexdigest()
         if row.get('ast_hash') != fingerprint and row.get('semantic_hash') != fingerprint:
             raise ValueError(f'stale manifest entry: {name}')
-    for name in ('web/app.js', 'sdo_reborn/curriculum.py', 'sdo_reborn/sections.py', 'PROJECT_STATE.md'):
+    for name in ('web/app.js', 'sdo_reborn/curriculum.py', 'sdo_reborn/sections.py'):
         if name not in seen:
             raise ValueError(f'no indexed symbols/headings for {name}')
     return len(nodes), len(edges), len(manifest)

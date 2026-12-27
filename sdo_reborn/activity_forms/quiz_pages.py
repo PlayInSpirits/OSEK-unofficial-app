@@ -1,5 +1,7 @@
 """Read only the pages explicitly linked by SDO for one open attempt."""
 
+from copy import copy
+import re
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
 from bs4 import BeautifulSoup
@@ -55,6 +57,80 @@ def page_info(soup, url):
             params["cmid"] = cmid[0]
         links[int(number)] = target._replace(query=urlencode(params), fragment="").geturl()
     return attempt, int(page), hidden.get("nextpage"), links, len(buttons)
+
+
+def nav_map(soup, url, attempt=""):
+    """Extract the full question navigation map for an open quiz attempt."""
+    query = parse_qs(urlparse(url).query)
+    if not attempt:
+        attempt = query.get("attempt", [""])[0]
+    current_raw = query.get("page", [""])[0]
+    if not current_raw.isdecimal():
+        page_input = soup.select_one('#region-main form input[type="hidden"][name="thispage"]')
+        current_raw = page_input.get("value", "0") if page_input else "0"
+    current_page = int(current_raw) if current_raw.isdecimal() else 0
+    buttons = soup.select(".qnbutton, [id^=quiznavbutton]")
+    if any(b.get("id", "").startswith("quiznavbutton") for b in buttons):
+        buttons = [b for b in buttons if b.get("id", "").startswith("quiznavbutton")]
+    cmid = query.get("cmid", [""])[0]
+    items = []
+    nav_pages = {}
+    page_counts = {}
+    current_index = 0
+    for idx, button in enumerate(buttons, 1):
+        clone = copy(button)
+        for hidden in clone.select(".accesshide, .sr-only"):
+            hidden.decompose()
+        raw_label = clone.get_text(" ", strip=True)
+        match = re.search(r"\d+", raw_label)
+        label = match.group(0) if match else (raw_label or str(idx))
+        cls = set(button.get("class", []))
+        on_page = "thispage" in cls
+        answered = bool(cls & {"answersaved", "complete", "correct", "partiallycorrect", "incorrect"})
+        flagged = "flagged" in cls
+        page_num = None
+        page_index = 0
+        blocked = False
+        href = button.get("href")
+        if href and attempt.isdecimal():
+            try:
+                target = urlparse(safe_url(urljoin(url, href)))
+                args = parse_qs(target.query)
+                number = args.get("page", ["0"])[0]
+                if target.path == ATTEMPT and args.get("attempt") == [attempt] and number.isdecimal():
+                    page_num = int(number)
+                    page_cmid = args.get("cmid", [cmid])[0] if ("cmid" in args or cmid) else ""
+                    params = {"attempt": attempt, "page": page_num}
+                    if page_cmid and page_cmid.isdecimal():
+                        params["cmid"] = page_cmid
+                    nav_pages[page_num] = target._replace(query=urlencode(params), fragment="").geturl()
+                    page_index = page_counts.get(page_num, 0)
+                    page_counts[page_num] = page_index + 1
+                    if page_num == current_page:
+                        on_page = True
+                else:
+                    blocked = not on_page
+            except (SDOError, ValueError):
+                blocked = not on_page
+        else:
+            if on_page:
+                page_num = current_page
+                page_index = current_index
+                current_index += 1
+            else:
+                blocked = True
+        if on_page and href and page_num == current_page:
+            current_index = max(current_index, page_index + 1)
+        items.append({
+            "label": label,
+            "page": page_num,
+            "pageIndex": page_index,
+            "onPage": on_page,
+            "answered": answered,
+            "flagged": flagged,
+            "blocked": blocked,
+        })
+    return {"currentPage": current_page, "items": items, "navPages": nav_pages}
 
 
 def read_other_pages(client, info, groups, parse_forms):

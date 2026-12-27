@@ -4,7 +4,7 @@ import json
 import re
 from copy import copy
 from pathlib import Path
-from urllib.parse import parse_qs, urljoin, urlparse
+from urllib.parse import parse_qs, unquote, urljoin, urlparse
 from uuid import uuid4
 
 import pypdfium2
@@ -13,7 +13,7 @@ from requests_toolbelt.multipart.encoder import MultipartEncoder
 
 from ..client import SDOError, SDONotFound, safe_url
 from ..diagnostic_log import logger
-from .quiz_pages import ATTEMPT, page_info
+from .quiz_pages import ATTEMPT, nav_map, page_info
 
 UPLOAD_MODULES = {"assign", "assignauto", "assignpractice"}
 FORM_TARGETS = {f"/mod/{module}/view.php" for module in UPLOAD_MODULES}
@@ -94,6 +94,7 @@ class ActivityForms:
         self.pending = {}
         self._attempts = {}
         self._quiz_modules = {}
+        self._quiz_nav = {}
 
     def attempt(self, token):
         if token not in self._attempts:
@@ -203,17 +204,23 @@ class ActivityForms:
                                 break
                 if cmid.isdecimal():
                     self._quiz_modules[token] = cmid
+            quiz_nav_public = None
             if questions and urlparse(url).path == ATTEMPT:
                 try:
                     info = page_info(soup, url)
                 except SDOError:
                     info = None
                 self._attempts[token] = (info, groups)
+                nav = nav_map(soup, url, hidden.get("attempt") or parse_qs(urlparse(url).query).get("attempt", [""])[0])
+                if nav["items"]:
+                    self._quiz_nav[token] = nav["navPages"]
+                    quiz_nav_public = {"currentPage": nav["currentPage"], "items": nav["items"]}
             while len(self.pending) > 35:
                 oldest = next(iter(self.pending))
                 del self.pending[oldest]
                 self._attempts.pop(oldest, None)
                 self._quiz_modules.pop(oldest, None)
+                self._quiz_nav.pop(oldest, None)
             selected_files = []
             if upload:
                 listing = upload.get("list")
@@ -222,13 +229,25 @@ class ActivityForms:
             allowed_extensions = upload_extensions(form, upload) if upload else []
             if upload:
                 upload["_extensions"] = allowed_extensions
+            assign_confirm = (
+                path in {f"/mod/{m}/view.php" for m in UPLOAD_MODULES}
+                and (
+                    hidden.get("action") in {"submit", "submitforgrading", "confirmsubmit"}
+                    or (
+                        not upload
+                        and not any(w["kind"] in {"text", "textarea"} for g in groups for w in g["widgets"])
+                        and any(re.search(r"отправить на проверку|подтвердить|продолжить|submit assignment|continue", b[0], re.I) for b in buttons)
+                    )
+                )
+            )
             rendered.append({
                 "token": token, "groups": groups, "buttons": [item[0] for item in buttons],
-                "confirm": bool(hidden.get("finishattempt") == "1" or path.endswith("startattempt.php")),
+                "confirm": bool(hidden.get("finishattempt") == "1" or path.endswith("startattempt.php") or assign_confirm),
                 "upload": bool(upload), "maxFiles": int(upload.get("maxfiles", 0)) if upload else 0,
                 "allowedExtensions": allowed_extensions,
                 "maxBytes": int(upload.get("maxbytes") or 0) if upload else 0,
                 "existingFiles": selected_files, "existingCount": int(upload.get("filecount", 0)) if upload else 0,
+                **({"quizNav": quiz_nav_public} if quiz_nav_public else {}),
             })
         return rendered
 
@@ -272,7 +291,42 @@ class ActivityForms:
         count = int(upload.get("filecount", 0))
         return maximum - count if maximum > 0 else None
 
-    def _upload(self, path, settings, sesskey):
+    def _delete_draft_file(self, filename, filepath, settings, sesskey):
+        payload = {
+            "sesskey": sesskey,
+            "client_id": str(settings["client_id"]),
+            "itemid": str(settings["itemid"]),
+            "filename": filename,
+            "filepath": filepath or "/",
+        }
+        response = self.client._request("POST", "/repository/draftfiles_ajax.php?action=delete", data=payload)
+        try:
+            data = response.json()
+        except ValueError:
+            raise SDOError("СДО не подтвердила удаление файла.") from None
+        if not isinstance(data, dict) or data.get("error"):
+            raise SDOError("СДО не разрешила удалить вложение.")
+
+    def delete_existing_file(self, token, filename):
+        entry = self.pending.get(token)
+        if not entry or not entry[3]:
+            raise SDOError("Форма загрузки больше недоступна. Откройте задание снова.")
+        _, _, hidden, upload, _, _ = entry
+        if not isinstance(filename, str) or not filename:
+            raise SDOError("Не указан файл для удаления.")
+        listing = upload.get("list")
+        if not isinstance(listing, list):
+            raise SDOError("Список вложений недоступен. Удалите файл в СДО.")
+        match = next((row for row in listing if isinstance(row, dict) and str(row.get("filename")) == filename), None)
+        if not match:
+            raise SDOError("Файл не найден в списке вложений этой формы.")
+        self._delete_draft_file(filename, str(match.get("filepath") or "/"), upload, hidden["sesskey"])
+        listing.remove(match)
+        upload["filecount"] = max(0, int(upload.get("filecount", 0)) - 1)
+        remaining = [str(row.get("filename")) for row in listing if isinstance(row, dict) and row.get("filename") not in {None, "."}]
+        return {"existingFiles": remaining, "existingCount": upload["filecount"]}
+
+    def _upload(self, path, settings, sesskey, *, _retried=False):
         picker = settings.get("filepicker") or {}
         repository = next((row for row in picker.get("repositories", {}).values() if row.get("type") == "upload"), None)
         if not repository:
@@ -301,18 +355,46 @@ class ActivityForms:
             data = response.json()
         except ValueError:
             raise SDOError("СДО не подтвердила загрузку файла") from None
-        if not isinstance(data, dict) or data.get("error") or data.get("event") == "fileexists" or not data.get("file"):
+        if isinstance(data, dict) and data.get("event") == "fileexists":
+            if _retried:
+                raise SDOError("Файл с таким именем уже загружен в СДО. Удалите старый файл или переименуйте новый.")
+            try:
+                self._delete_draft_file(path.name, "/", settings, sesskey)
+            except SDOError:
+                raise SDOError("Файл с таким именем уже загружен в СДО. Удалите старый файл или переименуйте новый.") from None
+            listing = settings.get("list")
+            if isinstance(listing, list):
+                kept = [row for row in listing if not (isinstance(row, dict) and str(row.get("filename")) == path.name)]
+                if len(kept) != len(listing):
+                    settings["filecount"] = max(0, int(settings.get("filecount", 0)) - (len(listing) - len(kept)))
+                    settings["list"] = kept
+            return self._upload(path, settings, sesskey, _retried=True)
+        if not isinstance(data, dict) or data.get("error") or not data.get("file"):
             raise SDOError("СДО отклонила файл. Проверьте формат, лимит и имя файла.")
+
+    @staticmethod
+    def _collect_file_signals(soup_node):
+        evidence = soup_node.select_one("#region-main")
+        signals = [evidence.get_text(" ", strip=True)] if evidence else []
+        if evidence:
+            signals.extend(unquote(anchor.get("href", "")) for anchor in evidence.select("a[href]"))
+        for script in soup_node.select("script"):
+            source = script.get_text()
+            for match in re.finditer(r"M\.form_filemanager\.init\(Y,\s*(\{)", source):
+                try:
+                    state = json.JSONDecoder().raw_decode(source[match.start(1):])[0]
+                except ValueError:
+                    continue
+                signals.append(json.dumps(state.get("list", []), ensure_ascii=False))
+        return signals
 
     def submit(self, token, button, values, paths):
         logger.info("activity_submit_start attachments=%d", len(paths or ()))
-        if paths:
-            self.validate_files(token, paths)
-        self._attempts.pop(token, None)
-        module = self._quiz_modules.pop(token, "")
-        entry = self.pending.pop(token, None)
+        entry = self.pending.get(token)
         if not entry:
             raise SDOError("Форма устарела. Откройте её заново.")
+        if paths:
+            self.validate_files(token, paths)
         url, action, hidden, upload, allowed, buttons = entry
         if not isinstance(button, int) or not 0 <= button < len(buttons):
             raise SDOError("СДО не предоставила эту кнопку")
@@ -329,7 +411,15 @@ class ActivityForms:
                 raise SDOError("Слишком много файлов для этой формы")
             for path in paths:
                 self._upload(Path(path), upload, hidden["sesskey"])
+                listing = upload.setdefault("list", [])
+                if isinstance(listing, list):
+                    listing.append({"filename": Path(path).name, "filepath": "/"})
+                upload["filecount"] = int(upload.get("filecount", 0)) + 1
                 logger.info("attachment_upload_ack")
+        self._attempts.pop(token, None)
+        module = self._quiz_modules.pop(token, "")
+        self._quiz_nav.pop(token, None)
+        self.pending.pop(token, None)
         label, name, value = buttons[button]
         if name:
             fields[name] = value
@@ -355,21 +445,55 @@ class ActivityForms:
             raise SDOError("СДО не подтвердила действие. Проверьте состояние задания перед повтором.")
         if upload and paths:
             logger.info("attachment_check_start")
-            try:
-                verified = self.client._get(url)
-            except SDONotFound:
-                if finishing:
-                    raise QuizFinishNotFound(url, attempt, module, response=response) from None
-                raise
-            checked = BeautifulSoup(verified, "html.parser")
-            evidence = checked.select_one("#region-main")
-            text = [evidence.get_text(" ", strip=True)] if evidence else []
-            for script in checked.select("script"):
-                for match in re.finditer(r"M\.form_filemanager\.init\(Y,\s*(\{)", script.get_text()):
-                    state = json.JSONDecoder().raw_decode(script.get_text()[match.start(1):])[0]
-                    text.append(json.dumps(state.get("list", []), ensure_ascii=False))
-            if not all(any(Path(path).name in signal for signal in text) for path in paths):
-                logger.warning("attachment_not_confirmed")
-                raise SDOError("СДО приняла запрос, но не показала сохранённые файлы. Проверьте состояние задания перед повтором.")
+            names = [Path(path).name for path in paths]
+            direct_signals = self._collect_file_signals(soup)
+            confirmed = all(any(filename in signal for signal in direct_signals) for filename in names)
+            if not confirmed:
+                try:
+                    verified = self.client._get(url)
+                except SDONotFound:
+                    if finishing:
+                        raise QuizFinishNotFound(url, attempt, module, response=response) from None
+                    raise
+                checked = BeautifulSoup(verified, "html.parser")
+                signals = self._collect_file_signals(checked)
+                confirmed = all(any(filename in signal for signal in signals) for filename in names)
+            if not confirmed:
+                dest_path = urlparse(response.url).path
+                if finishing and dest_path in ("/mod/quiz/summary.php", "/mod/quiz/review.php"):
+                    logger.info("attachment_finish_summary_ok")
+                else:
+                    logger.warning("attachment_not_confirmed")
+                    raise SDOError("СДО приняла запрос, но не показала сохранённые файлы. Проверьте состояние задания перед повтором.")
         logger.info("activity_submit_ok attachments=%d", len(paths or ()))
+        return response.url, soup
+
+    def jump_quiz_page(self, token, target_page, values):
+        entry = self.pending.get(token)
+        if not entry:
+            raise SDOError("Форма устарела. Откройте её заново.")
+        nav_pages = self._quiz_nav.get(token, {})
+        if type(target_page) is not int or target_page not in nav_pages:
+            raise SDOError("СДО не разрешает переход к этой странице вопроса.")
+        _, action, hidden, _, allowed, _ = entry
+        if not isinstance(values, dict):
+            raise SDOError("Недопустимые данные формы")
+        fields = hidden.copy()
+        for key, value in values.items():
+            if not isinstance(value, str) or len(value) > 250_000 or key not in allowed or allowed[key] is not None and value not in allowed[key]:
+                raise SDOError("Недопустимое значение поля")
+            fields[key] = value
+        fields["nextpage"] = str(target_page)
+        fields.pop("finishattempt", None)
+        self._attempts.pop(token, None)
+        self._quiz_modules.pop(token, None)
+        self._quiz_nav.pop(token, None)
+        self.pending.pop(token, None)
+        response = self.client._request("POST", action, data=fields)
+        soup = BeautifulSoup(response.text, "html.parser")
+        error = soup.select_one("#region-main .alert-danger, #region-main .error, #region-main .invalid-feedback:not([hidden])")
+        if error and error.get_text(" ", strip=True):
+            raise SDOError(error.get_text(" ", strip=True)[:350])
+        if not self.client._logged_in(response.text):
+            raise SDOError("СДО не подтвердила переход между страницами теста.")
         return response.url, soup

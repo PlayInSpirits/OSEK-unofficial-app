@@ -123,13 +123,13 @@ def _protect_inflight(method):
 
 class Bridge:
     PUBLIC_METHODS = (
-        "quiz_pages", "study_ai", "study_pdf_topics", "study_assignment_doc", "lesson_pdf_page", "study_summary_page", "save_study_summary_pdf",
+        "quiz_pages", "quiz_jump_page", "study_ai", "study_pdf_topics", "study_assignment_doc", "lesson_pdf_page", "study_summary_page", "save_study_summary_pdf",
         "study_ai_settings", "save_study_ai_settings", "manage_study_ai_keys",
         "bootstrap", "resume", "login", "refresh", "dashboard_panel", "load_home_cache", "save_home_cache", "topics", "course_filter", "curriculum", "saved_plan_target", "open_saved_link", "start_program", "sign_student_card",
         "programs", "student_section", "course_image", "pdf_page", "log_event",
         "get_log_path", "begin_inbox_sync", "conversations", "conversation_messages", "send_message",
         "search_people", "send_to_user", "mark_conversation_read", "mark_notification_read",
-        "recordings", "activity_pick", "activity_submit", "app_version", "check_for_update",
+        "recordings", "activity_pick", "activity_delete_file", "activity_submit", "app_version", "check_for_update",
         "logout", "settings", "set_autostart", "set_notification_sounds", "course_progress", "course_progress_batch",
         "window_command", "refresh_update", "install_update", "update_notice", "acknowledge_update_notice",
         "document_pick", "document_check", "document_check_progress", "document_open_link", "set_appearance",
@@ -223,6 +223,8 @@ class Bridge:
             if raw.get("_owner") == path.stem:
                 view=display_plan_cache.presentation(raw.get("planPresentation"),out.get("programs"))
                 if view:out["planPresentation"]=view
+                teachers=display_plan_cache.synced_teachers(raw.get("syncedTeachers"),out.get("programs"))
+                if teachers:out["syncedTeachers"]=teachers
             return out
         except (OSError, ValueError, RecursionError, TypeError):
             return {}
@@ -248,6 +250,8 @@ class Bridge:
                 snapshot["overallProgress"] = _safe_overall_snapshot(snapshot["overallProgress"],programs)
             view=display_plan_cache.presentation(data.get("planPresentation"),snapshot.get("programs"),prior.get("planPresentation"))
             if view:snapshot["planPresentation"]=view
+            teachers=display_plan_cache.synced_teachers(data.get("syncedTeachers"),snapshot.get("programs"),prior.get("syncedTeachers"))
+            if teachers:snapshot["syncedTeachers"]=teachers
             panels = snapshot.get("panels")
             if isinstance(panels, dict):
                 snapshot["panels"] = {key: panels[key] for key in ("calendar", "deadlines") if key in panels}
@@ -754,7 +758,7 @@ class Bridge:
     @_protect_inflight
     def study_assignment_doc(self, course, number, title, source_title, url, instructions, profile=None, output="docx"):
         from .assignment_material import lesson_parts
-        from .platforms.assignment_doc import document, filename, needs_tables
+        from .platforms.assignment_doc import document, filename, requires_tables
         from .study_ai import AIError
 
         username = self.client.username
@@ -798,10 +802,10 @@ class Bridge:
             if essay:
                 context = {"topic": title, "assignment": instructions}
             tasks = self._study_ai.assignment(config["key"], context, materials)
-            numbered = set(re.findall(r"(?im)(?:^|\n)\s*задание\s+(\d+)", instructions))
-            wants_tables = needs_tables(instructions)
+            numbered = set(re.findall(r"(?im)(?:^|\n)\s*задание\s*№?\s*(\d+)\s*[.):—-]", instructions))
+            wants_tables = requires_tables(instructions)
             valid_tasks = isinstance(tasks, list) and 1 <= len(tasks) <= 30 and (
-                not numbered or len(tasks) == len(numbered))
+                len(numbered) < 2 or len(tasks) >= len(numbered))
             if valid_tasks:
                 for task in tasks:
                     if (not isinstance(task, dict) or not isinstance(task.get("heading"), str)
@@ -1023,13 +1027,33 @@ class Bridge:
         return {"ok": open_check_link(url)}
 
     @_protect_inflight
+    def quiz_jump_page(self, token, target_page, values):
+        return self._section_operation(
+            "quiz_jump_page", self.student_sections.jump_quiz_page,
+            token, target_page, values, priority=ACTIVE_WORK,
+        )
+
+    @_protect_inflight
+    def activity_delete_file(self, token, filename):
+        return self._section_operation(
+            "activity_delete_file", self.student_sections.delete_activity_file,
+            token, filename, priority=ACTIVE_WORK,
+        )
+
+    @_protect_inflight
     def activity_submit(self, token, button, values, include_files):
         with self._lock.hold(ACTIVE_WORK):
-            selected = self._activity_files.pop(token, ())
-            return self._section_operation(
+            selected = self._activity_files.get(token, ())
+            result = self._section_operation(
                 "activity_submit", self.student_sections.submit_activity, token, button, values,
                 selected if include_files else (),
             )
+            still_pending = token in self.student_sections.forms.pending
+            if not still_pending:
+                self._activity_files.pop(token, None)
+            if not result["ok"]:
+                result["recoverable"] = still_pending
+            return result
 
     def _section_operation(self, name, operation, *arguments, priority=STANDARD, interruptible=None):
         started = time.monotonic()

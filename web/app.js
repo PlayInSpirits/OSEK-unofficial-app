@@ -111,6 +111,7 @@ function flushHomeCache() {
     return window.pywebview.api.save_home_cache(owner,{
       ...(overallProgramsConfirmed || cachedPrograms.length ? {programs:cachedPrograms} : {}),
       planPresentation:{schema:1,plans:[...planPresentation.values()]},
+      ...(syncedTeachers.size || teachersSyncComplete ? {syncedTeachers:{schema:1,complete:teachersSyncComplete,items:[...syncedTeachers.values()]}} : {}),
       ...(overallSnapshot || overallPhase==='settled' ? {overallProgress:overallSnapshot} : {}),
       days:[...dayCache].slice(-28),panels:cachedPanels,profile:cachedProfile,dashboard:{courses:[],profile:model.profile},
     });
@@ -125,6 +126,9 @@ window.addEventListener('pagehide',flushHomeCache);
 
 // Display-only snapshots are never inserted into these live permission/semester maps.
 const homePlanCache = new Map(), planMeta = new Map(), planPresentation = new Map();
+let cachedConversations = [];
+const syncedTeachers = new Map();
+let teachersSyncComplete = false;
 // These tokens represent only the current screen's outstanding navigation, never an auth grant.
 const studyNavigation = new Map(), studyWaiters = new Set();
 // Catalog verification is shared by all three screens. Let independent reads and active coursework
@@ -467,6 +471,8 @@ function showPage(page, program = '') {
   if (!['resources', 'reader', 'course'].includes(page)) sessionStorage.setItem('osek-page', page);
   if (page !== 'reader') {
     if (quizSession) parkQuiz(); else parkDraft();
+    clearQuizTimer();
+    pendingQuizFocus = null;
     readerHistory.length = 0;
     ++readerVersion;
     $('reader-content').replaceChildren();
@@ -481,7 +487,10 @@ function showPage(page, program = '') {
   if (page === 'home') queueProgress();
   if (page === 'courses') refreshCourseCatalog();
   if (page === 'curriculum') loadCurriculum(program || $('nav-program').value);
-  if (page === 'messages' && $('back-to-conversations').classList.contains('hidden')) loadConversations().catch(()=>{});
+  if (page === 'messages' && $('back-to-conversations').classList.contains('hidden')) {
+    loadConversations().catch(()=>{});
+    ensureTeachersSynced().catch(()=>{});
+  }
   if (page === 'notifications') refreshNotificationPage().catch(()=>{});
   if (page === 'settings') loadAISettings().catch(() => { $('ai-settings-status').textContent = 'Не удалось прочитать настройки ИИ.'; });
 }
@@ -508,9 +517,13 @@ async function loadCourseImage(image) {
     if (!result.ok) throw Error(result.error);
     if (account !== accountVersion) return;
     if (url.includes('/mod_gbooks/pages/')) rememberReaderAsset(url, result.data, result.data.length);
-    if (image.isConnected) image.src = result.data;
+    if (image.isConnected) {
+      image.src = result.data;
+      if (image.classList.contains('message-avatar-img')) image.closest('.message-avatar')?.classList.add('has-photo');
+    }
   } catch (error) {
     if (!image.isConnected) return;
+    if (image.classList.contains('message-avatar-img')) { image.remove(); return; }
     image.replaceWith(element('p', 'muted', error.message || 'Не удалось открыть изображение.'));
   }
 }
@@ -998,7 +1011,11 @@ async function openReferenceMaterial(url, title) {
 $('course-reference-back').addEventListener('click', renderReferenceTopics);
 
 function openReader(section, title, url, avatar = '', reference = null, verifiedReader=null) {
-  if (parkedQuiz && section === 'material' && new URL(url).pathname.startsWith('/mod/quiz/')) { restoreQuiz(); return; }
+  if (parkedQuiz && section === 'material') {
+    const parkedJob = workAddress(parkedQuiz.reading.section, parkedQuiz.reading.title, parkedQuiz.reading.originalUrl || parkedQuiz.reading.url);
+    const nextJob = workAddress(section, title, url);
+    if (parkedJob?.quiz && nextJob?.quiz && sameActivity(parkedJob, nextJob)) { restoreQuiz(); return; }
+  }
   if (submittingWork) return;
   const stored=[...pausedDrafts].find(([reading])=>reading.section===section && [reading.url,reading.originalUrl].includes(url));
   if (stored) {parkDraft(); paintReaderSnapshot(stored[1]);return;}
@@ -1008,8 +1025,20 @@ function openReader(section, title, url, avatar = '', reference = null, verified
     forbidNewWork(); return;
   }
   if (quizSession && readerHistory.at(-1) === quizSession) {
-    const path = section === 'material' ? new URL(url).pathname : '';
-    if (path !== '/mod/quiz/summary.php') { parkQuiz(); readerHistory.length = 0; }
+    let targetPath = '', targetAttempt = '', currentAttempt = '';
+    try {
+      const targetUrl = new URL(url);
+      targetPath = section === 'material' ? targetUrl.pathname : '';
+      targetAttempt = targetUrl.searchParams.get('attempt') || '';
+      currentAttempt = new URL(quizSession.url).searchParams.get('attempt') || '';
+    } catch {}
+    if (['/mod/quiz/summary.php', '/mod/quiz/attempt.php'].includes(targetPath) &&
+        currentAttempt && targetAttempt === currentAttempt) {
+      quizSession.url = url;
+      renderReader(verifiedReader);
+      return;
+    }
+    if (targetPath !== '/mod/quiz/summary.php') { parkQuiz(); readerHistory.length = 0; }
   }
   startReaderEntry(section,title,url,avatar,reference);
   renderReader(verifiedReader);
@@ -1070,6 +1099,7 @@ function paintReader(data, reading) {
   if (data.title) $('reader-title').textContent = data.title;
   if (data.url) reading.url = data.url;
   reading.quizReviewUrl = data.quizReviewUrl;
+  if (data.course?.url) reading.course = data.course;
   if (data.assignmentInstructions) reading.assignmentInstructions = data.assignmentInstructions;
   if (!reading.assignmentInstructions && data.forms?.some(form => form.upload)) {
     const current = new URL(reading.url);
@@ -1081,12 +1111,28 @@ function paintReader(data, reading) {
     });
     if (previous) reading.assignmentInstructions = previous.assignmentInstructions;
   }
+  if (!reading.reference && reading.course?.url && data.forms?.some(form => form.upload) && !reading._loadingRef && window.pywebview?.api?.topics) {
+    reading._loadingRef = true;
+    const refAccount = accountVersion;
+    window.pywebview.api.topics(reading.course.url).then(result => {
+      if (refAccount !== accountVersion || readerHistory.at(-1) !== reading || !result?.ok || !result.data?.items) return;
+      const topics = result.data.items.map(item => ({...item, description: materialLabels[item.kind] || ''}));
+      reading.reference = {course: reading.course, topics};
+      syncCourseReference(reading.reference);
+      reading._refreshDraftControls?.();
+    }).catch(() => {}).finally(() => { reading._loadingRef = false; });
+  }
   syncQuizResultsNavigation(reading);
   const path = reading.section === 'material' ? new URL(reading.url).pathname : '';
   if (data.attemptCompleted) {reading.dirtyAnswer=false; reading.attemptFinished=true;}
-  if (data.attemptCompleted && quizSession === reading) quizSession = null;
+  if (data.attemptCompleted && quizSession === reading) { quizSession = null; clearQuizTimer(); }
   else if (['/mod/quiz/attempt.php', '/mod/quiz/summary.php'].includes(path)) quizSession = reading;
-  else if (quizSession === reading || path === '/mod/quiz/review.php') quizSession = null;
+  else if (quizSession === reading || path === '/mod/quiz/review.php') { quizSession = null; clearQuizTimer(); }
+  if (['/mod/quiz/attempt.php', '/mod/quiz/summary.php'].includes(path) && Number.isInteger(data.quizTimeLeft) && data.quizTimeLeft > 0) {
+    startQuizTimer(data.quizTimeLeft);
+  } else if (!['/mod/quiz/attempt.php', '/mod/quiz/summary.php'].includes(path) || !data.quizTimeLeft) {
+    clearQuizTimer();
+  }
   if (data.contact) {
     renderTeacher(data.contact, content, reading.avatar);
   } else if (data.events) {
@@ -1163,6 +1209,9 @@ function paintReader(data, reading) {
     if (!content.hasChildNodes()) empty(content, 'СДО не вернула подробности.');
   }
   mountQuizPanels();
+  if (path === '/mod/quiz/summary.php' && quizDeadlineMs > 0) {
+    content.prepend(createQuizTimerBadge());
+  }
 }
 
 function syncQuizResultsNavigation(reading) {
@@ -1428,41 +1477,61 @@ function assignmentTopicNumber(title, material = false) {
 function assignmentDraftButton(reading, status, essayForm, output, rules) {
   const format = output === 'pdf' ? 'PDF' : 'Word';
   const number = assignmentTopicNumber(reading.title);
-  const options = (reading.reference?.topics || []).filter(item => {
-    if (!assignmentTopicNumber(item.title, true) || !item.url || item.locked) return false;
-    try {
-      const url = new URL(item.url);
-      return url.origin === 'https://sdo.i-spo.ru' && (
-        /^\/mod\/(?:page|book|nwresource|resource|gbooks)\/view\.php$/.test(url.pathname) ||
-        url.pathname.startsWith('/pluginfile.php/') || url.pathname === '/report/studybook/getpdf.php');
-    } catch { return false; }
-  });
-  const matches = number ? options.filter(item => assignmentTopicNumber(item.title, true) === number) : [];
   const button = element('button', 'ghost', 'Создать черновик ' + format + ' с ИИ');
   button.type = 'button';
-  const instructions = reading.assignmentInstructions || '';
-  const pick = !essayForm && matches.length !== 1 && options.length ? element('select') : null;
-  if (pick) {
-    pick.setAttribute('aria-label', 'Учебный материал для этой работы');
-    pick.append(new Option('Выберите материал этой работы', ''));
-    for (const [i, item] of options.entries()) pick.append(new Option(item.title, String(i)));
-    pick.onchange = () => { button.disabled = !pick.value || !instructions; };
-    button.materialPicker = pick;
+  let options = [], matches = [], pick = null;
+  function collectOptions() {
+    options = (reading.reference?.topics || []).filter(item => {
+      if (!assignmentTopicNumber(item.title, true) || !item.url || item.locked) return false;
+      try {
+        const url = new URL(item.url);
+        return url.origin === 'https://sdo.i-spo.ru' && (
+          /^\/mod\/(?:page|book|nwresource|resource|gbooks)\/view\.php$/.test(url.pathname) ||
+          url.pathname.startsWith('/pluginfile.php/') || url.pathname === '/report/studybook/getpdf.php');
+      } catch { return false; }
+    });
+    matches = number ? options.filter(item => assignmentTopicNumber(item.title, true) === number) : [];
   }
-  button.disabled = !essayForm && (!instructions || matches.length !== 1);
-  if (button.disabled) button.title = !instructions ? 'СДО не передала условие работы. Откройте страницу задания.'
-    : pick ? 'Выберите материал этой работы из списка дисциплины.' : 'В дисциплине не найдена доступная пронумерованная учебная тема.';
+  function refreshDraftState() {
+    collectOptions();
+    const instructions = reading.assignmentInstructions || '';
+    const needPicker = !essayForm && matches.length !== 1 && options.length > 0;
+    if (needPicker) {
+      if (!pick) {
+        pick = element('select');
+        pick.setAttribute('aria-label', 'Учебный материал для этой работы');
+        pick.onchange = () => { button.disabled = !pick.value || !(reading.assignmentInstructions || ''); };
+      }
+      const prev = pick.value;
+      pick.replaceChildren(new Option('Выберите материал этой работы', ''));
+      for (const [i, item] of options.entries()) pick.append(new Option(item.title, String(i)));
+      if (prev && Number(prev) < options.length) pick.value = prev;
+      button.materialPicker = pick;
+    } else {
+      pick?.remove();
+      pick = null;
+      button.materialPicker = null;
+    }
+    button.disabled = !essayForm && (!instructions || (matches.length !== 1 && !pick?.value));
+    button.title = !button.disabled ? '' : !instructions ? 'СДО не передала условие работы. Откройте страницу задания.'
+      : pick ? 'Выберите материал этой работы из списка дисциплины.' : 'В дисциплине не найдена доступная пронумерованная учебная тема.';
+  }
+  refreshDraftState();
+  button.refreshDraft = refreshDraftState;
   button.onclick = async () => {
     if (!activeReading(reading) && forbidNewWork()) return;
+    collectOptions();
+    const instructions = reading.assignmentInstructions || '';
     const source = matches.length === 1 ? matches[0] : pick?.value ? options[Number(pick.value)] : null;
     if (!essayForm && (!source || !instructions)) return;
     const account = accountVersion;
     const topic = source?.title.replace(/^\s*(?:тем[аыуе]|topic|unit|lesson)\s*№?\s*\d+(?:\.\d+)*[. :–-]*/i, '').trim() || source?.title;
     const title = reading.title || 'Задание';
+    const courseTitle = reading.reference?.course?.title || reading.course?.title || '';
     const args = essayForm
-      ? [reading.reference?.course?.title || '', '', title, title, '',
+      ? [courseTitle, '', title, title, '',
          essayForm.querySelector('.activity-question-text')?.innerText.trim() || '']
-      : [reading.reference.course.title, assignmentTopicNumber(source.title, true), topic, source.title, source.url, instructions];
+      : [courseTitle, assignmentTopicNumber(source.title, true), topic, source.title, source.url, instructions];
     button.disabled = true;
     activityRequests += 1;
     status.textContent = essayForm ? 'Готовлю черновик по условию задания…' : 'Открываю материал темы и готовлю черновик…';
@@ -1505,9 +1574,69 @@ function assignmentDraftButton(reading, status, essayForm, output, rules) {
 
 let activityRequests = 0;
 
+let pendingQuizFocus = null;
+let quizTimerInterval = null;
+let quizDeadlineMs = 0;
+
+function formatQuizCountdown(seconds) {
+  const s = Math.max(0, Math.floor(seconds));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  const pad = n => String(n).padStart(2, '0');
+  return h > 0 ? `${pad(h)}:${pad(m)}:${pad(rem)}` : `${pad(m)}:${pad(rem)}`;
+}
+
+function clearQuizTimer() {
+  if (quizTimerInterval) { clearInterval(quizTimerInterval); quizTimerInterval = null; }
+  quizDeadlineMs = 0;
+  document.querySelectorAll('.quiz-timer-badge').forEach(node => node.remove());
+}
+
+function updateQuizTimerBadges() {
+  if (!quizDeadlineMs) return;
+  const left = Math.ceil((quizDeadlineMs - Date.now()) / 1000);
+  const text = left <= 0 ? 'Время вышло — отправьте попытку' : 'Осталось: ' + formatQuizCountdown(left);
+  document.querySelectorAll('.quiz-timer-badge').forEach(node => {
+    node.textContent = text;
+    node.classList.toggle('quiz-timer-warn', left > 60 && left <= 300);
+    node.classList.toggle('quiz-timer-urgent', left <= 60);
+  });
+  if (left <= 0 && quizTimerInterval) {
+    clearInterval(quizTimerInterval);
+    quizTimerInterval = null;
+  }
+}
+
+function createQuizTimerBadge() {
+  const badge = element('div', 'quiz-timer-badge');
+  badge.setAttribute('role', 'timer');
+  badge.setAttribute('aria-live', 'off');
+  const left = Math.ceil((quizDeadlineMs - Date.now()) / 1000);
+  badge.textContent = left <= 0 ? 'Время вышло — отправьте попытку' : 'Осталось: ' + formatQuizCountdown(left);
+  badge.classList.toggle('quiz-timer-warn', left > 60 && left <= 300);
+  badge.classList.toggle('quiz-timer-urgent', left <= 60);
+  return badge;
+}
+
+function startQuizTimer(seconds) {
+  if (quizTimerInterval) clearInterval(quizTimerInterval);
+  quizDeadlineMs = Date.now() + seconds * 1000;
+  quizTimerInterval = setInterval(updateQuizTimerBadges, 1000);
+}
+
+function isPreviousPage(button) {
+  return /предыдущая страница|previous page/i.test(button?.textContent || '');
+}
+
 function mountQuizPanels() {
   const form = $('reader-content').querySelector('.quiz-work');
-  $('quiz-map').replaceChildren(...(form ? [form.questionMap] : []));
+  const nodes = [];
+  if (form) {
+    if (quizDeadlineMs > 0) nodes.push(createQuizTimerBadge());
+    nodes.push(form.questionMap);
+  }
+  $('quiz-map').replaceChildren(...nodes);
   $('quiz-toolbox').replaceChildren(...(form?.aiTools ? [form.aiTools] : []));
   $('reader-layout').classList.toggle('quiz-active', Boolean(form));
   $('reader-layout').classList.toggle('reader-split', Boolean(form || courseReference));
@@ -1517,16 +1646,20 @@ function isFinish(button) {
   return /закончить попытку|завершить попытку|finish attempt/i.test(button?.textContent || '');
 }
 
-function prepareQuiz(form, controls) {
+function prepareQuiz(form, controls, data = null, reading = null) {
   const cards = [...controls.querySelectorAll('.activity-question')];
   if (!cards.length) return;
   form.classList.add('quiz-work');
   form.aiTools = controls.querySelector('.study-question-tools');
+  const nav = data?.quizNav?.items?.length > cards.length ? data.quizNav : null;
   const map = element('section', 'panel quiz-index');
   form.questionMap = map;
   const grid = element('div', 'quiz-numbers');
-  map.append(element('h2', '', 'Вопросы теста'), grid,
-    element('small', 'muted', '✓ Есть ответ　 ≠ Расхождение с ИИ　 ⚑ Отмечен'));
+  map.append(element('h2', '', 'Вопросы теста'));
+  if (nav) {
+    map.append(element('small', 'muted quiz-page-meta', `Страница ${nav.currentPage + 1} · Всего вопросов: ${nav.items.length}`));
+  }
+  map.append(grid, element('small', 'muted', '✓ Есть ответ　 ≠ Расхождение с ИИ　 ⚑ Отмечен'));
   const line = element('div', 'quiz-metrics');
   const position = element('strong');
   const filled = element('span', 'muted');
@@ -1543,11 +1676,38 @@ function prepareQuiz(form, controls) {
   footer.append(previous, next, ...submitters);
   controls.append(footer);
   let current = 0;
-  const buttons = cards.map((card, i) => {
-    const button = element('button', '', i + 1);
-    button.type = 'button';
-    button.onclick = () => select(i);
-    grid.append(button);
+  const buttons = new Array(cards.length);
+  async function jumpToRemote(item) {
+    if (submittingWork || controls.disabled || !data?.token || !window.pywebview?.api?.quiz_jump_page) return;
+    const values = Object.fromEntries(new FormData(form));
+    const version = readerVersion;
+    submittingWork = true;
+    activityRequests += 1;
+    if (reading) reading.pendingTransfer = true;
+    controls.disabled = true;
+    try {
+      const result = await window.pywebview.api.quiz_jump_page(data.token, item.page, values);
+      if (version !== readerVersion) return;
+      if (!result?.ok) throw Error(result?.error || 'Не удалось перейти к странице.');
+      pendingQuizFocus = {page: item.page, index: item.pageIndex || 0};
+      if (reading) { reading.dirtyAnswer = false; paintReader(result.data, reading); }
+      document.querySelector('main.content').scrollTop = 0;
+    } catch (error) {
+      if (version === readerVersion) {
+        const msg = form.querySelector('[role=status]');
+        if (msg) msg.textContent = error.message;
+        controls.disabled = false;
+      }
+    } finally {
+      activityRequests -= 1;
+      if (reading) reading.pendingTransfer = false;
+      submittingWork = false;
+      syncQuestionAIButtons();
+      drainProgress();
+      queueUpdateSync();
+    }
+  }
+  cards.forEach(card => {
     const flag = card.querySelector('.activity-flag');
     if (flag) card.prepend(flag);
     const choices = card.querySelectorAll('.activity-choice:not(.activity-flag)');
@@ -1556,8 +1716,46 @@ function prepareQuiz(form, controls) {
         ? 'Выберите один или несколько вариантов' : 'Выберите один вариант';
       card.querySelector('.activity-question-text')?.after(element('small', 'muted quiz-hint', hint));
     }
-    return button;
   });
+  if (nav) {
+    let localIndex = 0;
+    for (const item of nav.items) {
+      const button = element('button', item.onPage ? '' : 'other-page', item.label);
+      button.type = 'button';
+      if (item.onPage && localIndex < cards.length) {
+        const i = localIndex++;
+        buttons[i] = button;
+        button.onclick = () => select(i);
+      } else {
+        if (item.answered) button.classList.add('answered');
+        if (item.flagged) button.classList.add('flagged');
+        button.setAttribute('aria-label', 'Вопрос ' + item.label + (item.answered ? ', есть ответ' : ', нет ответа') + (item.flagged ? ', отмечен' : '') + (item.blocked ? ', недоступен' : ', другая страница'));
+        if (item.blocked) {
+          button.disabled = true;
+          button.title = 'Последовательная навигация: переходите через «Следующая страница»';
+        } else {
+          button.title = `Перейти к вопросу ${item.label} (ответы на текущей странице сохранятся)`;
+          button.onclick = () => jumpToRemote(item);
+        }
+      }
+      grid.append(button);
+    }
+    for (let i = localIndex; i < cards.length; i++) {
+      const button = element('button', '', i + 1);
+      button.type = 'button';
+      button.onclick = () => select(i);
+      buttons[i] = button;
+      grid.append(button);
+    }
+  } else {
+    cards.forEach((_, i) => {
+      const button = element('button', '', i + 1);
+      button.type = 'button';
+      button.onclick = () => select(i);
+      buttons[i] = button;
+      grid.append(button);
+    });
+  }
   function update() {
     let count = 0;
     cards.forEach((card, i) => {
@@ -1567,6 +1765,7 @@ function prepareQuiz(form, controls) {
           input.value.trim() && !(input.tagName === 'SELECT' && input.value === '0')));
       if (answered) count++;
       const button = buttons[i];
+      if (!button) return;
       const differs = answered && card.querySelector('.study-ai-suggested') &&
         [...card.querySelectorAll('.activity-choice:not(.activity-flag,.clear-choice)')].some(choice =>
           choice.querySelector('input').checked !== choice.classList.contains('study-ai-suggested'));
@@ -1574,10 +1773,10 @@ function prepareQuiz(form, controls) {
       button.classList.toggle('differs', Boolean(differs));
       button.classList.toggle('flagged', marked);
       button.setAttribute('aria-current', i === current ? 'step' : 'false');
-      button.setAttribute('aria-label', 'Вопрос ' + (i + 1) + (differs ? ', расхождение с ИИ' : answered ? ', есть ответ' : ', нет ответа') + (marked ? ', отмечен' : ''));
+      button.setAttribute('aria-label', 'Вопрос ' + button.textContent + (differs ? ', расхождение с ИИ' : answered ? ', есть ответ' : ', нет ответа') + (marked ? ', отмечен' : ''));
     });
     progress.value = count;
-    filled.textContent = `Отвечено ${count} из ${cards.length}`;
+    filled.textContent = `Отвечено ${count} из ${cards.length}` + (nav ? ' на странице' : '');
   }
   function select(index, focus = true) {
     if (controls.disabled || !cards[index]) return;
@@ -1585,8 +1784,11 @@ function prepareQuiz(form, controls) {
     cards.forEach((card, i) => card.classList.toggle('hidden', i !== index));
     previous.disabled = !index;
     next.classList.toggle('hidden', index === cards.length - 1);
-    submitters.forEach(button => button.classList.toggle('hidden', index !== cards.length - 1 && !isFinish(button)));
-    position.textContent = `Вопрос ${index + 1} из ${cards.length}`;
+    submitters.forEach(button => {
+      const show = isFinish(button) || (isPreviousPage(button) ? index === 0 : index === cards.length - 1);
+      button.classList.toggle('hidden', !show);
+    });
+    position.textContent = `Вопрос ${index + 1} из ${cards.length}` + (nav ? ` (стр. ${nav.currentPage + 1})` : '');
     update();
     if (focus) {
       cards[index].tabIndex = -1;
@@ -1599,13 +1801,18 @@ function prepareQuiz(form, controls) {
   form.addEventListener('input', update);
   form.addEventListener('suggestions', update);
   form.addEventListener('submit', event => {
-    if (current < cards.length - 1 && !isFinish(event.submitter)) {
+    if (current < cards.length - 1 && !isFinish(event.submitter) && !isPreviousPage(event.submitter)) {
       event.preventDefault();
       event.stopImmediatePropagation();
       select(current + 1);
     }
   });
-  select(0, false);
+  let startIndex = 0;
+  if (pendingQuizFocus && (!nav || pendingQuizFocus.page === nav.currentPage) && cards[pendingQuizFocus.index]) {
+    startIndex = pendingQuizFocus.index;
+  }
+  pendingQuizFocus = null;
+  select(startIndex, false);
 }
 
 function isClearChoice(widget) {
@@ -1646,8 +1853,18 @@ function renderActivityForm(data, reading) {
   const quizUpload = data.upload && !upload;
   const essay = quizUpload && data.groups.length === 1 && data.groups[0].question;
   const actions = upload || essay ? element('div', 'answer-actions') : controls;
-  const needsFile = data.upload && !data.existingCount &&
-    !data.groups.some(group => group.widgets.some(w => !/:flagged$/.test(w.name)));
+  const hasTextWidgets = data.groups.some(group => group.widgets.some(w => !/:flagged$/.test(w.name) && ['textarea', 'text', 'number'].includes(w.kind)));
+  const answerMissing = () => {
+    if (!data.upload) return false;
+    if (files.length > 0 || data.existingCount > 0) return false;
+    if (hasTextWidgets) {
+      return ![...controls.querySelectorAll('textarea[name], input[type=text][name], input[type=number][name]')]
+        .some(input => !/:flagged$/.test(input.name) && input.value.trim().length > 0);
+    }
+    return true;
+  };
+  let refreshFiles = null;
+  let full = data.upload && data.maxFiles > 0 && data.existingCount >= data.maxFiles;
   const attachment = document.createDocumentFragment();
   if (data.upload) {
     const heading = element('div', 'answer-heading');
@@ -1662,7 +1879,8 @@ function renderActivityForm(data, reading) {
     if (data.maxBytes > 0) limits.push(data.maxBytes >= 1073741824 ? 'До ' + (data.maxBytes / 1073741824).toLocaleString('ru-RU') + ' ГБ' : 'До ' + (data.maxBytes / 1048576).toLocaleString('ru-RU') + ' МБ');
     if (limits.length) attachment.append(element('strong', 'upload-limits', limits.join(' · ')));
     if (data.uploadRules) attachment.append(element('p', 'upload-rules', data.uploadRules));
-    if (data.existingCount) attachment.append(element('p', 'muted', data.existingFiles.join(', ') || 'На СДО уже есть вложения.'));
+    const existingBox = element('div', 'existing-attachments');
+    attachment.append(existingBox);
     function row(kind, symbol, title, caption, button) {
       const box = element('div', 'answer-row ' + kind);
       const icon = element('span', 'answer-icon', symbol);
@@ -1678,15 +1896,22 @@ function renderActivityForm(data, reading) {
       form.classList.add('assignment-answer');
       const draft = assignmentDraftButton(reading, status, essay ? form : null, output, data.uploadRules);
       draft.textContent = 'Создать черновик';
+      const draftCaption = element('small', '', draft.disabled ? draft.title : output === 'pdf' ? 'Сохраню PDF для сдачи и Word для правок в одной папке. Прикрепите PDF вручную.' : essay ? 'Gemini подготовит файл по условию задания. Проверьте его и прикрепите вручную.' :
+        'Gemini получит условие и учебный материал: текст, Word (.docx) или PDF. Проверьте черновик и прикрепите его вручную.');
       const draftRow = row('answer-draft', '✧', element('strong', '', output === 'pdf' ? 'Черновик PDF с ИИ' : 'Черновик Word с ИИ'),
-        element('small', '', draft.disabled ? draft.title : output === 'pdf' ? 'Сохраню PDF для сдачи и Word для правок в одной папке. Прикрепите PDF вручную.' : essay ? 'Gemini подготовит файл по условию задания. Проверьте его и прикрепите вручную.' :
-          'Gemini получит условие и учебный материал: текст, Word (.docx) или PDF. Проверьте черновик и прикрепите его вручную.'), draft);
-      if (draft.materialPicker) draftRow.querySelector('.answer-details').append(draft.materialPicker);
-      actions.append(element('small', '', essay ? 'Проверьте вложение перед завершением попытки' : needsFile ? 'В СДО уйдёт только прикреплённый файл' : 'Проверьте ответ перед сохранением в СДО'));
+        draftCaption, draft);
+      const draftDetails = draftRow.querySelector('.answer-details');
+      if (draft.materialPicker) draftDetails.append(draft.materialPicker);
+      reading._refreshDraftControls = () => {
+        draft.refreshDraft?.();
+        if (draft.materialPicker && !draft.materialPicker.isConnected) draftDetails.append(draft.materialPicker);
+        draftCaption.textContent = draft.disabled ? draft.title : output === 'pdf' ? 'Сохраню PDF для сдачи и Word для правок в одной папке. Прикрепите PDF вручную.' : essay ? 'Gemini подготовит файл по условию задания. Проверьте его и прикрепите вручную.' :
+          'Gemini получит условие и учебный материал: текст, Word (.docx) или PDF. Проверьте черновик и прикрепите его вручную.';
+      };
+      actions.append(element('small', '', essay ? 'Проверьте вложение перед завершением попытки' : !hasTextWidgets ? 'В СДО уйдёт только прикреплённый файл' : 'Проверьте ответ перед сохранением в СДО'));
     }
     const pick = element('button', 'ghost', 'Прикрепить файл');
     pick.type = 'button';
-    const full = data.maxFiles > 0 && data.existingCount >= data.maxFiles;
     pick.disabled = full;
     const remove = element('button', 'ghost hidden', '×');
     remove.type = 'button';
@@ -1695,16 +1920,60 @@ function renderActivityForm(data, reading) {
     const selection = element('strong');
     const hint = element('small');
     row('answer-file', '▤', selection, hint, pick).append(remove);
-    function refreshFiles(sizes = []) {
+    function renderExistingFiles() {
+      existingBox.replaceChildren();
+      if (!data.existingCount) return;
+      const list = Array.isArray(data.existingFiles) ? data.existingFiles : [];
+      if (!list.length) {
+        existingBox.append(element('p', 'muted', 'На СДО уже есть вложения.'));
+        return;
+      }
+      const canDelete = typeof window.pywebview?.api?.activity_delete_file === 'function';
+      for (const name of list) {
+        const line = element('div', 'existing-attachment-row');
+        line.append(element('span', 'muted', name));
+        if (canDelete) {
+          const del = element('button', 'ghost', 'Удалить');
+          del.type = 'button';
+          del.onclick = async () => {
+            if (!window.confirm('Удалить вложение «' + name + '» из СДО?')) return;
+            controls.disabled = true;
+            status.textContent = 'Удаляю вложение…';
+            try {
+              const result = await window.pywebview.api.activity_delete_file(data.token, name);
+              if (!result.ok) throw Error(result.error);
+              data.existingFiles = result.data.existingFiles;
+              data.existingCount = result.data.existingCount;
+              full = data.maxFiles > 0 && data.existingCount >= data.maxFiles;
+              pick.disabled = full;
+              reading.dirtyAnswer = true; reading.workSaved = false;
+              status.textContent = 'Вложение удалено.';
+              renderExistingFiles();
+              refreshFiles();
+            } catch (error) {
+              status.textContent = error.message;
+            } finally {
+              controls.disabled = false;
+            }
+          };
+          line.append(del);
+        }
+        existingBox.append(line);
+      }
+    }
+    refreshFiles = (sizes = []) => {
       const chosen = files.length > 0;
       badge.textContent = chosen ? 'Выбрано на компьютере' : data.existingCount ? 'Есть вложения в СДО' : 'Ещё не отправлен';
       selection.textContent = chosen ? files.join(', ') : full ? 'Лимит вложений достигнут' : 'Файл не выбран';
       const size = sizes.length && sizes.every(Number.isFinite) ? Math.ceil(sizes.reduce((a,b) => a+b, 0) / 1024) + ' КБ · ' : '';
-      hint.textContent = chosen ? size + 'Выбрано файлов: ' + files.length : full ? 'Удалите старое вложение в СДО для замены' : 'Прикрепите готовый ответ с компьютера';
+      hint.textContent = chosen ? size + 'Выбрано файлов: ' + files.length : full ? 'Удалите старое вложение для замены' : 'Прикрепите готовый ответ с компьютера';
       pick.textContent = chosen ? 'Заменить' : 'Прикрепить файл';
+      pick.disabled = full;
       remove.classList.toggle('hidden', !chosen);
-      for (const button of actions.querySelectorAll('button[type=submit]')) button.disabled = needsFile && !chosen && !(quizUpload && isFinish(button));
-    }
+      const missing = answerMissing();
+      for (const button of actions.querySelectorAll('button[type=submit]')) button.disabled = missing && !(quizUpload && isFinish(button));
+    };
+    renderExistingFiles();
     refreshFiles();
     pick.onclick = async () => {
       if (!activeReading(reading) && forbidNewWork()) return;
@@ -1858,20 +2127,24 @@ function renderActivityForm(data, reading) {
     button.type = 'submit';
     button.value = String(index);
     if (upload && /^сохранить$/i.test(text)) button.textContent = 'Сохранить в СДО →';
-    button.disabled = needsFile && !files.length && !(quizUpload && isFinish(button));
+    button.disabled = answerMissing() && !(quizUpload && isFinish(button));
     actions.append(button);
   }
   if (upload || essay) controls.append(actions);
+  if (hasTextWidgets && refreshFiles) {
+    form.addEventListener('input', () => { if (!controls.disabled) refreshFiles(); });
+    refreshFiles();
+  }
   form.append(controls, status);
-  if ((!quizUpload || data.groups.length > 1) && new URL(reading.url).pathname.startsWith('/mod/quiz/')) prepareQuiz(form, controls);
+  if ((!quizUpload || data.groups.length > 1) && new URL(reading.url).pathname.startsWith('/mod/quiz/')) prepareQuiz(form, controls, data, reading);
   form.addEventListener('submit', async event => {
     event.preventDefault();
     if(submittingWork || controls.disabled) return;
     if ((updateRequired() || updateInstalling) && !activeReading(reading) && !quizSession) {
       forbidNewWork(); return;
     }
-    if (needsFile && !files.length && !(quizUpload && isFinish(event.submitter))) {
-      status.textContent = 'Выберите файл для ответа.';
+    if (answerMissing() && !(quizUpload && isFinish(event.submitter))) {
+      status.textContent = hasTextWidgets ? 'Введите текст ответа или прикрепите файл.' : 'Выберите файл для ответа.';
       return;
     }
     if (quizUpload && !files.length && !data.existingCount &&
@@ -1891,7 +2164,11 @@ function renderActivityForm(data, reading) {
     try {
       const result = await window.pywebview.api.activity_submit(data.token, index, values, Boolean(files.length));
       if (version !== readerVersion) return;
-      if (!result.ok) throw Error(result.error);
+      if (!result.ok) {
+        const err = Error(result.error);
+        err.recoverable = result.recoverable === true;
+        throw err;
+      }
       const wasAttempt = quizSession === reading;
       reading.dirtyAnswer = false; pausedDrafts.delete(reading); updateQuizBanner();
       reading.attemptFinished = Boolean(result.data.attemptCompleted);
@@ -1910,11 +2187,19 @@ function renderActivityForm(data, reading) {
       document.querySelector('main.content').scrollTop = 0;
     } catch (error) {
       if (version !== readerVersion) return;
-      status.textContent = error.message + ' Введённые ответы пока остаются на экране. Перед обновлением формы перепишите их.';
-      const reload = element('button', 'ghost', 'Обновить форму');
-      reload.type = 'button';
-      reload.onclick = renderReader;
-      form.append(reload);
+      if (error.recoverable) {
+        status.textContent = error.message;
+        controls.disabled = false;
+        refreshFiles?.();
+      } else {
+        status.textContent = error.message + ' Введённые ответы пока остаются на экране. Перед обновлением формы перепишите их.';
+        if (!form.querySelector('.activity-reload-btn')) {
+          const reload = element('button', 'ghost activity-reload-btn', 'Обновить форму');
+          reload.type = 'button';
+          reload.onclick = renderReader;
+          form.append(reload);
+        }
+      }
     } finally {
       activityRequests -= 1; reading.pendingTransfer=false;
       submittingWork=false;if(isQuiz) syncQuestionAIButtons();
@@ -2353,6 +2638,7 @@ function restorePlanPresentation(raw) {
     if (rows.some(r=>!r) || (!rows.length && !plan.complete)) continue;
     planPresentation.set(plan.program,{program:plan.program,time:plan.time,complete:plan.complete,rows,...savedSemesterMenu(plan)});
   }
+  syncCurriculumTeachers();
 }
 function rememberLivePlan(id) {
   const meta=planMeta.get(id), live=homePlanCache.get(id);
@@ -2759,6 +3045,7 @@ function applyProgramPlan(id,result,preservePresentation=false) {
   planTimes.set(id, Date.now());
   planFailures.delete(id);
   if(!preservePresentation) rememberLivePlan(id);
+  syncCurriculumTeachers();
   seedSavedOverall(); flushHomeCache();
   if (changed) {
     paintCourseCatalog();
@@ -3059,7 +3346,7 @@ function queueProgress() {
   else if(homeCacheOwner && !$('page-home').classList.contains('hidden')) progressPostponed=true;
 }
 
-const progressBatchLimit=3;
+const progressBatchLimit=1;
 async function readCourseMarks(api,batch,parallel) {
   // Native code bounds concurrent authenticated GETs and validates each course against the live plan.
   // Never re-send a rejected batch through the legacy path; this fallback is for an older bridge only.
@@ -3544,7 +3831,7 @@ async function signedIn(result) {
   if(homeCacheOwner && homeCacheOwner!==result.username) $('app').classList.add('hidden');
   clearTimeout(cacheTimer);
   homeCacheOwner = ''; overallSnapshot = null; overallPhase = 'initial'; overallProgramsConfirmed = false;
-  planPresentation.clear(); resetStudyLane(); programsUnavailable=false; overallNoActive=false;
+  planPresentation.clear(); syncedTeachers.clear(); cachedConversations = []; teachersSyncComplete = false; clearQuizTimer(); pendingQuizFocus = null; resetStudyLane(); programsUnavailable=false; overallNoActive=false;
   ++progressRun; progressLoading = false;
   paintOverallProgress();
   programRequest = null;
@@ -3569,7 +3856,23 @@ async function signedIn(result) {
   cachedPrograms = Array.isArray(cache.programs) ? cache.programs.filter(p=>p && p.id != null) : [];
   overallSnapshot = restoreOverall(cache.overallProgress,overallProgramIds());
   paintOverallProgress();
-  restorePlanPresentation(cache.planPresentation); seedSavedOverall();
+  restorePlanPresentation(cache.planPresentation);
+  if (cache.syncedTeachers?.schema === 1 && Array.isArray(cache.syncedTeachers.items)) {
+    const allowedPrograms = new Set(overallProgramIds());
+    for (const item of cache.syncedTeachers.items) {
+      const uid = String(item?.userId || '');
+      const name = safeSavedText(item?.name, 160);
+      const profileUrl = safeBookmark(item?.profileUrl, 'teacher', uid) ? item.profileUrl : '';
+      const progs = Array.isArray(item?.programs) ? item.programs.filter(p => allowedPrograms.has(String(p))).map(String) : [];
+      const subjects = Array.isArray(item?.subjects) ? item.subjects.map(s => safeSavedText(s, 200)).filter(Boolean).slice(0, 30) : [];
+      const avatar = safeAvatarUrl(item?.avatar);
+      if (/^[1-9]\d{0,15}$/.test(uid) && name && profileUrl && progs.length) {
+        syncedTeachers.set(uid, {userId: uid, name, profileUrl, subjects, programs: progs, ...(avatar ? {avatar} : {})});
+      }
+    }
+  }
+  syncCurriculumTeachers();
+  seedSavedOverall();
   cachedPanels = cache.panels || {};
   cachedProfile = cache.profile || null;
   sectionCache.clear();
@@ -4251,7 +4554,7 @@ $('logout').addEventListener('click', async () => {
   await window.pywebview.api.logout();
   clearTimeout(cacheTimer);
   homeCacheOwner = ''; overallSnapshot = null; overallPhase = 'initial'; overallProgramsConfirmed = false;
-  planPresentation.clear(); resetStudyLane(); programsUnavailable=false; overallNoActive=false;
+  planPresentation.clear(); syncedTeachers.clear(); cachedConversations = []; teachersSyncComplete = false; clearQuizTimer(); pendingQuizFocus = null; resetStudyLane(); programsUnavailable=false; overallNoActive=false;
   ++progressRun; progressLoading = false; paintOverallProgress();
   cachedPrograms = [];
   cachedPanels = {};
@@ -4536,16 +4839,206 @@ window.refreshInbox = (owner, kind, data) => {
   } else if(kind==='notifications' && !notificationRead && !pendingNotificationWrites.size) applyNotifications(data?.items,data?.unread);
 };
 
+function safeAvatarUrl(raw) {
+  if (typeof raw !== 'string' || !raw || raw.length > 512) return '';
+  try {
+    const u = new URL(raw);
+    if (u.origin !== 'https://sdo.i-spo.ru' || u.username || u.password || u.hash) return '';
+    if (!u.pathname.startsWith('/pluginfile.php/') && !u.pathname.startsWith('/theme/')) return '';
+    if (![...u.searchParams].every(([k, v]) => k === 'rev' && /^\d{1,16}$/.test(v))) return '';
+    return raw;
+  } catch { return ''; }
+}
+
+function personInitials(name) {
+  const parts = String(name || '').trim().split(/\s+/).filter(Boolean);
+  if (!parts.length) return '?';
+  return parts.slice(0, 2).map(word => Array.from(word)[0].toUpperCase()).join('');
+}
+
+function personAvatar(url, name, sizeClass = '') {
+  const wrap = element('span', 'message-avatar' + (sizeClass ? ' ' + sizeClass : ''));
+  wrap.setAttribute('aria-hidden', 'true');
+  wrap.append(element('span', 'message-avatar-initials', personInitials(name)));
+  const safe = safeAvatarUrl(url);
+  if (safe) {
+    const img = element('img', 'message-avatar-img');
+    img.alt = '';
+    img.dataset.sdoImage = safe;
+    imageObserver.observe(img);
+    wrap.append(img);
+  }
+  return wrap;
+}
+
+function setConversationHeader(name, avatar = '') {
+  const heading = $('conversation-title');
+  heading.replaceChildren(personAvatar(avatar, name, 'message-avatar-lg'), element('span', '', name));
+}
+
+function syncCurriculumTeachers() {
+  const allowedIds = overallProgramIds();
+  if (!allowedIds.length) return;
+  const allComplete = overallProgramsConfirmed && allowedIds.every(pid => {
+    const meta = planMeta.get(pid);
+    return meta?.complete === true && !meta.stale;
+  });
+  const found = new Map();
+  for (const pid of allowedIds) {
+    const live = homePlanCache.get(pid);
+    const meta = planMeta.get(pid);
+    const rows = Array.isArray(live) && !meta?.stale ? disciplineRows(live) : (planPresentation.get(pid)?.rows || []);
+    for (const row of rows) {
+      if (row.stale || !row.teacher) continue;
+      const tid = String(row.teacherId || teacherProfileId(row.teacher_url) || '');
+      if (!/^[1-9]\d{0,15}$/.test(tid)) continue;
+      const rawUrl = row.teacher_url || row.teacherUrl || ('https://sdo.i-spo.ru/user/profile.php?id=' + tid);
+      if (!safeBookmark(rawUrl, 'teacher', tid)) continue;
+      const name = safeSavedText(row.teacher, 160);
+      if (!name) continue;
+      const existing = found.get(tid) || {userId: tid, name, profileUrl: rawUrl, subjects: [], programs: []};
+      existing.name = name;
+      existing.profileUrl = rawUrl;
+      const rowAvatar = safeAvatarUrl(row.teacher_avatar || row.avatar);
+      if (rowAvatar) existing.avatar = rowAvatar;
+      else if (syncedTeachers.get(tid)?.avatar && !existing.avatar) existing.avatar = syncedTeachers.get(tid).avatar;
+      if (!existing.programs.includes(pid)) existing.programs.push(pid);
+      const subject = safeSavedText(row.title, 200);
+      if (subject && !existing.subjects.includes(subject) && existing.subjects.length < 30) existing.subjects.push(subject);
+      found.set(tid, existing);
+    }
+  }
+  let changed = false;
+  for (const [tid, item] of found) {
+    const prev = syncedTeachers.get(tid);
+    if (!prev || JSON.stringify(prev) !== JSON.stringify(item)) {
+      syncedTeachers.set(tid, item);
+      changed = true;
+    }
+  }
+  if (allComplete) {
+    for (const tid of [...syncedTeachers.keys()]) {
+      if (!found.has(tid)) {
+        syncedTeachers.delete(tid);
+        changed = true;
+      }
+    }
+    if (!teachersSyncComplete) {
+      teachersSyncComplete = true;
+      changed = true;
+    }
+  }
+  if (changed) {
+    scheduleHomeCache();
+    if (!$('page-messages').classList.contains('hidden') && $('back-to-conversations').classList.contains('hidden') && messagesLoaded) {
+      paintConversations(cachedConversations);
+    }
+  }
+}
+
+async function ensureTeachersSynced() {
+  const account = accountVersion;
+  try {
+    if (!cachedPrograms.length && await renderHomePrograms() === false) return;
+    if (account !== accountVersion) return;
+    for (const program of cachedPrograms) {
+      if (account !== accountVersion || $('page-messages').classList.contains('hidden')) return;
+      if (backgroundPaused()) { retryLearningWhenIdle(account); return; }
+      const pid = String(program.id);
+      if (homePlanCache.has(pid) && Date.now() - (planTimes.get(pid) || 0) < progressFreshMs) continue;
+      try { await requestProgramPlan(pid); }
+      catch (error) { if (error instanceof DeferredStudyRead) return; }
+    }
+    if (account === accountVersion) syncCurriculumTeachers();
+  } catch {}
+}
+
+async function openTeacherConversation(teacher) {
+  const account = accountVersion;
+  const placeholder = {userId: Number(teacher.userId), name: teacher.name, avatar: teacher.avatar || '', id: null, pendingTeacher: true};
+  currentConversation = placeholder;
+  logAction('message_open');
+  setConversationHeader(teacher.name, teacher.avatar);
+  $('message-form').classList.add('hidden');
+  empty($('conversation-messages'), 'Проверяю доступность переписки…');
+  try {
+    const result = await window.pywebview.api.student_section('teacher', '', teacher.profileUrl, true);
+    if (account !== accountVersion || currentConversation !== placeholder) return;
+    if (!result?.ok || !result.data?.contact) {
+      empty($('conversation-messages'), result?.error || 'Не удалось открыть диалог с преподавателем.');
+      return;
+    }
+    await openConversation(result.data.contact);
+  } catch {
+    if (account === accountVersion && currentConversation === placeholder) {
+      empty($('conversation-messages'), 'Не удалось открыть диалог с преподавателем.');
+    }
+  }
+}
+
 function paintConversations(items) {
   messagesLoaded = true;
+  cachedConversations = Array.isArray(items) ? items : [];
   const list = $('conversation-list'); list.replaceChildren();
-  for (const item of items) {
-    const row = element('button', 'conversation-row', item.name + (item.unread ? ` · ${item.unread} новых` : ''));
+  const seenIds = new Set();
+  const seenNames = new Set();
+  for (const item of cachedConversations) {
+    if (item.userId) seenIds.add(String(item.userId));
+    if (item.name) seenNames.add(String(item.name).trim().toLowerCase());
+    const row = element('button', 'conversation-row');
+    row.type = 'button';
     row.dataset.conversationId = item.id;
+    const body = element('div', 'conversation-row-body');
+    body.append(element('strong', 'conversation-row-name', item.name));
+    if (item.unread) body.append(element('span', 'unread-pill', `${item.unread} новых`));
+    row.append(personAvatar(item.avatar, item.name), body);
     row.addEventListener('click', () => openConversation(item));
     list.append(row);
   }
-  if (!items.length) empty(list, 'Переписок пока нет.');
+  const teachers = [...syncedTeachers.values()]
+    .filter(t => !seenIds.has(String(t.userId)) && !seenNames.has(t.name.trim().toLowerCase()))
+    .sort((a, b) => a.name.localeCompare(b.name, 'ru'));
+  if (teachers.length) {
+    list.append(element('p', 'muted conversation-group-label', 'Преподаватели'));
+    for (const teacher of teachers) {
+      const row = element('button', 'conversation-row teacher-contact-row');
+      row.type = 'button';
+      row.dataset.teacherId = teacher.userId;
+      const body = element('div', 'conversation-row-body');
+      body.append(element('strong', 'conversation-row-name', teacher.name));
+      if (teacher.subjects?.length) {
+        const preview = teacher.subjects.slice(0, 2).join(', ') + (teacher.subjects.length > 2 ? ` +${teacher.subjects.length - 2}` : '');
+        body.append(element('small', 'muted', preview));
+      }
+      row.append(personAvatar(teacher.avatar, teacher.name), body);
+      row.addEventListener('click', () => openTeacherConversation(teacher));
+      list.append(row);
+    }
+  }
+  if (!cachedConversations.length && !teachers.length) empty(list, 'Переписок пока нет.');
+}
+
+function buildSearchResultRow(person) {
+  const teacher = person.userId ? syncedTeachers.get(String(person.userId)) : null;
+  const closed = person.canMessage === false;
+  const row = element('button', 'conversation-row person-result-row' + (closed ? ' person-closed' : ''));
+  row.type = 'button';
+  const body = element('div', 'person-result-body');
+  body.append(element('strong', 'person-result-name', person.name));
+  const meta = element('div', 'person-result-meta');
+  if (teacher) meta.append(element('span', 'person-pill person-pill-teacher', 'Преподаватель'));
+  if (person.isContact) meta.append(element('span', 'person-pill', 'В контактах'));
+  if (person.id) meta.append(element('span', 'person-pill person-pill-active', 'Есть диалог'));
+  if (closed) meta.append(element('span', 'person-pill person-pill-closed', 'Сообщения закрыты'));
+  else if (!teacher && !person.isContact && !person.id) meta.append(element('span', 'muted', 'Можно написать'));
+  body.append(meta);
+  if (teacher?.subjects?.length) {
+    const preview = teacher.subjects.slice(0, 2).join(', ') + (teacher.subjects.length > 2 ? ` +${teacher.subjects.length - 2}` : '');
+    body.append(element('small', 'muted', preview));
+  }
+  row.append(personAvatar(person.avatar || teacher?.avatar, person.name), body);
+  row.addEventListener('click', () => openConversation({...person, avatar: person.avatar || teacher?.avatar || ''}));
+  return row;
 }
 
 $('people-search-form').addEventListener('submit', async event => {
@@ -4561,12 +5054,20 @@ $('people-search-form').addEventListener('submit', async event => {
     return;
   }
   list.replaceChildren();
-  for (const person of result.data) {
-    const row = element('button', 'conversation-row', person.name);
-    row.addEventListener('click', () => openConversation(person));
-    list.append(row);
+  const people = Array.isArray(result.data) ? result.data : [];
+  if (!people.length) { empty(list, 'СДО не нашла собеседников.'); return; }
+  list.append(element('p', 'muted search-results-meta', `Найдено: ${people.length}`));
+  const isKnown = person => Boolean(person.isContact || person.id || (person.userId && syncedTeachers.has(String(person.userId))));
+  const known = people.filter(isKnown);
+  const others = people.filter(person => !isKnown(person));
+  if (known.length && others.length) {
+    list.append(element('p', 'muted conversation-group-label', 'Контакты и преподаватели'));
+    for (const person of known) list.append(buildSearchResultRow(person));
+    list.append(element('p', 'muted conversation-group-label', 'Пользователи СДО'));
+    for (const person of others) list.append(buildSearchResultRow(person));
+  } else {
+    for (const person of people) list.append(buildSearchResultRow(person));
   }
-  if (!result.data.length) empty(list, 'СДО не нашла собеседников.');
 });
 $('back-to-conversations').addEventListener('click', () => {
   $('people-search-input').value = '';
@@ -4576,7 +5077,7 @@ $('back-to-conversations').addEventListener('click', () => {
 async function openConversation(item) {
   currentConversation = item;
   logAction('message_open');
-  $('conversation-title').textContent = item.name;
+  setConversationHeader(item.name, item.avatar);
   $('message-form').classList.add('hidden');
   if (!item.id) {
     empty($('conversation-messages'), item.canMessage ? 'Новая переписка' : 'СДО запретила отправку сообщений этому собеседнику.');
@@ -4602,7 +5103,7 @@ async function openConversation(item) {
     if (!marked.ok) throw Error(marked.error);
     item.unread = 0;
     const row = [...$('conversation-list').children].find(node => node.dataset.conversationId === String(item.id));
-    if (row) row.textContent = item.name;
+    if (row) row.querySelector('.unread-pill')?.remove();
   } catch (error) {
     if (account === accountVersion && currentConversation === item) showMessage(error.message || 'Не удалось отметить переписку прочитанной');
   }

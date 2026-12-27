@@ -70,12 +70,14 @@ def assignment_instructions(soup, url):
         return plain_node(project_content(intro, url)).strip()
     body = BeautifulSoup(str(scope.select_one("[role=main]") or scope), "html.parser")
     for private in body.select("form, nav, aside, footer, header, .gradingtable, .userprofile, [data-region*=submission], "
-                               "[class*=submission], [class*=feedback], table, a, button, input, textarea"):
+                               "[class*=submission], [class*=feedback], table.quizattemptsummary, button, input, textarea, .btn"):
         private.decompose()
+    for anchor in body.select("a"):
+        anchor.unwrap()
     lines = []
     active = False
-    for node in body.select("h2, h3, h4, p, li"):
-        if node.find_parent(["p", "li"]):
+    for node in body.select("h2, h3, h4, p, li, table"):
+        if node.find_parent(["p", "li", "table"]):
             continue
         text = plain_node(project_content(node, url)).strip()
         if re.search(r"состояние ответа|статус ответа|комментари[ий]|последнее изменение|отзыв преподавателя|"

@@ -23,7 +23,7 @@ class OfflineCourses(Synthetic):
 
     def dispatch(self, op, args):
         if op!='course_progress_batch':return super().dispatch(op,args)
-        size=len(args[0]);assert 1<=size<=3
+        size=len(args[0]);assert size==1
         self.waves.append(size);self.barrier=threading.Barrier(size)
         return self.native.course_progress_batch(*args)
 
@@ -77,10 +77,10 @@ def main():
         p.goto((ROOT/'web/index.html').as_uri());p.evaluate("dispatchEvent(new Event('pywebviewready'))")
         wait(p,"overallSnapshot?.pct===23.6 && !progressLoading")
         assert p.locator('#home-progress .progress-value').all_text_contents()==['69%','0%','0%','17%','61%','9%','0%','80%','0%','0%']
-        assert fixture.waves==[3,3,3,1] and fixture.reads==10 and fixture.peak==3 and fixture.now==0
+        assert fixture.waves==[1]*10 and fixture.reads==10 and fixture.peak==1 and fixture.now==0
         assert p.evaluate("overallSnapshot.exact && overallSnapshot.expected===10") and not fixture.violations
         assert block.call_count==0 and not errors and not network and not blocked,(errors,network,blocked)
-    print('PASS 1.74 end-to-end Home → native Bridge → 10 synthetic personal course pages: 4 bounded waves, peak 3 concurrent read-only responses, 23.6% and ten correct rows, zero external HTTP.')
+    print('PASS end-to-end Home → native Bridge → 10 synthetic personal course pages: 10 sequential single-item waves, peak 1 read-only response, 23.6% and ten correct rows, zero external HTTP.')
 
 
 if __name__=='__main__':main()

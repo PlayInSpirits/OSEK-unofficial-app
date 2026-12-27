@@ -19,8 +19,7 @@ GROUPS = """
  api.course_progress=async()=>{++single;throw Error('Do not bypass a present batch endpoint');};
  api.course_progress_batch=jobs=>new Promise(resolve=>{
    const ids=jobs.map(o=>Number(new URL(o.url).searchParams.get('id')));
-   if(jobs.length>3 || !jobs.length || new Set(ids).size!==ids.length ||
-        jobs.some((o,i)=>!Number.isInteger(ids[i]) || ids[i]<1 || ids[i]>10 || typeof o.refresh!=='boolean'))
+   if(jobs.length!==1 || !Number.isInteger(ids[0]) || ids[0]<1 || ids[0]>10 || typeof jobs[0].refresh!=='boolean')
       errorsInBridge.push('invalid batch');
    const who=owner;
    const items=ids.map(id=>({ok:true,data:{completed:who==='a'?(changed?40:values[id-1]):0,total:100}}));
@@ -54,48 +53,53 @@ def main():
         def release(i,kind='ok'):
             p.evaluate('([i,kind])=>readBatch(i,kind)',[i,kind])
         field=p.locator('#home-progress-total-value');names=p.locator('#home-progress .progress-value')
-        for i,ids in enumerate(([1,2,3],[4,5,6],[7,8,9],[10])):
-            assert wave(i)==ids
+        for i in range(10):
+            assert wave(i)==[i+1]
             assert p.evaluate("!overallSnapshot") and field.inner_text() in ('','—')
-            if i==1:assert names.all_text_contents()[:3]==['69%','0%','0%']
+            if i==1:assert names.all_text_contents()[:1]==['69%']
             release(i)
         wait(p,'!progressLoading && overallSnapshot?.pct===23.6')
         assert field.inner_text()=='23,6%' and p.evaluate("paintLog.join(',')==='23.6' && overallSnapshot.expected===10")
-        # A dirty measurement yields to foreground work but a sibling result is usable. No partial denominator.
+        # A dirty measurement yields to foreground work without changing the published denominator.
         p.evaluate("""()=>{window.changed=true;dirtyProgress.add(courseKey(rowsForTest()[1].url));age();
           function rowsForTest(){return homePlanCache.get('12');}}""")
-        assert wave(4)==[1,2,3];assert p.evaluate('waves[4].jobs[1].refresh')
-        release(4,'partial');wait(p,"!progressLoading && !!retryStudyTimer")
-        assert field.inner_text()=='23,6%' and names.all_text_contents()[:3]==['40%','0%','40%']
+        assert wave(10)==[1];release(10)
+        assert wave(11)==[2];assert p.evaluate('waves[11].jobs[0].refresh')
+        release(11,'partial');wait(p,"!progressLoading && !!retryStudyTimer")
+        assert field.inner_text()=='23,6%' and names.all_text_contents()[:2]==['40%','0%']
         assert p.evaluate("!courseFailures.size && !planFailures.size && dirtyProgress.size===1 && !planTimes.has('12') && planLoads===1 && homePlanCache.get('12').length===11")
-        p.wait_for_timeout(120);assert p.evaluate('waves.length===5')
-        assert wave(5)==[2,4,5] and p.evaluate('waves[5].jobs[0].refresh && planLoads===2')
-        release(5);assert wave(6)==[6,7,8];release(6);assert wave(7)==[9,10];release(7)
+        p.wait_for_timeout(120);assert p.evaluate('waves.length===12')
+        assert wave(12)==[2] and p.evaluate('waves[12].jobs[0].refresh && planLoads===2')
+        release(12)
+        for idx,cid in enumerate((3,4,5,6,7,8,9,10), start=13):
+            assert wave(idx)==[cid];release(idx)
         wait(p,"!progressLoading && overallSnapshot?.pct===40 && !dirtyProgress.size")
         assert p.evaluate("paintLog.join(',')==='23.6,40' && !single")
         # A malformed response must not shift a returned result onto a different URL and must not fan out retries.
-        p.evaluate('age()');assert wave(8)==[1,2,3];release(8,'short')
+        p.evaluate('age()');assert wave(21)==[1];release(21,'short')
         wait(p,"!progressLoading && overallPhase==='incomplete'")
-        assert field.inner_text()=='40%' and p.evaluate('courseFailures.size===3 && waves.length===9 && !single')
+        assert field.inner_text()=='40%' and p.evaluate('courseFailures.size===1 && waves.length===22 && !single')
         # A pending reply from A arrives after a real logout and a second validated sign-in with overlapping IDs.
-        p.evaluate("courseFailures.clear();age()");assert wave(9)==[1,2,3]
+        p.evaluate("courseFailures.clear();age()");assert wave(22)==[1]
         p.locator('.account-menu > summary').click();p.locator('.account-menu [data-page=settings]').click();p.locator('#logout').click()
         p.evaluate("window.owner='b'");p.locator('#username').fill('b');p.locator('#password').fill('fixture')
-        p.locator('#login-form button[type=submit]').click();assert wave(10)==[1,2,3]
-        release(9);assert p.evaluate("homeCacheOwner==='b' && !overallSnapshot && !progressCache.size")
-        release(10);wait(p,'!progressLoading && overallSnapshot?.pct===0 && overallSnapshot.observed===3')
+        p.locator('#login-form button[type=submit]').click();assert wave(23)==[1]
+        release(22);assert p.evaluate("homeCacheOwner==='b' && !overallSnapshot && !progressCache.size")
+        release(23);assert wave(24)==[2];release(24);assert wave(25)==[3];release(25)
+        wait(p,'!progressLoading && overallSnapshot?.pct===0 && overallSnapshot.observed===3')
         assert names.all_text_contents()==['0%','0%','0%']
         # A portal-specified pause applies even if the Home tab or visibility listener is triggered repeatedly.
-        p.evaluate('age()');assert wave(11)==[1,2,3];release(11,'limited')
+        p.evaluate('age()');assert wave(26)==[1];release(26,'limited')
         wait(p,"!progressLoading && progressRateResumeAt-Date.now()>29000")
         p.locator('.app-header [data-page=courses]:visible').first.click();p.locator('.app-header [data-page=home]:visible').first.click()
         p.evaluate("for(let i=0;i<6;i++)document.dispatchEvent(new Event('visibilitychange'))")
-        p.wait_for_timeout(850);assert p.evaluate('waves.length===12 && !courseFailures.size && !single')
+        p.wait_for_timeout(850);assert p.evaluate('waves.length===27 && !courseFailures.size && !single')
         p.evaluate("window.originalClock=Date.now.bind(Date);Date.now=()=>originalClock()+31_000;document.dispatchEvent(new Event('visibilitychange'))")
-        assert wave(12)==[1,2,3];release(12);wait(p,'!progressLoading && overallSnapshot.pct===0')
+        assert wave(27)==[1];release(27);assert wave(28)==[2];release(28);assert wave(29)==[3];release(29)
+        wait(p,'!progressLoading && overallSnapshot.pct===0')
         assert not errors and not network and p.evaluate('!single && !errorsInBridge.length'),(errors,network)
         browser.close()
-    print('PASS 1.74 grouped Home reads: 10 courses in 3+3+3+1, 23.6% atomic, mixed/deferred retry (no hot loop), malformed result ignored, no duplicate fallback, isolated second login; offline.')
+    print('PASS sequential Home reads: 10 courses one by one, 23.6% atomic, deferred retry (no hot loop), malformed result ignored, no duplicate fallback, isolated second login; offline.')
 
 
 if __name__=='__main__':main()

@@ -150,3 +150,46 @@ class DisplayPlanCacheTests(unittest.TestCase):
         self.row['courseUrl']=route+'&sesskey=secret';self.row['teacherUrl']='https://evil.invalid/user/profile.php?id=711';self.plan['time']+=1
         self.save(self.cache);stored=self.plans()[0]['rows'][0]
         self.assertNotIn('courseUrl',stored);self.assertNotIn('teacherUrl',stored)
+
+    def test_synced_teachers_allowlist_merge_and_complete_pruning(self):
+        teacher_a = {"userId": "101", "name": "Преподаватель А",
+                     "profileUrl": "https://sdo.i-spo.ru/user/profile.php?id=101",
+                     "subjects": ["Математика"], "programs": ["41"]}
+        teacher_b = {"userId": "202", "name": "Преподаватель Б",
+                     "profileUrl": "https://sdo.i-spo.ru/user/profile.php?id=202",
+                     "subjects": ["Физика"], "programs": ["41"]}
+        bad_url = {"userId": "303", "name": "Плохой",
+                   "profileUrl": "https://evil.invalid/user/profile.php?id=303",
+                   "subjects": ["Х"], "programs": ["41"]}
+        bad_prog = {"userId": "404", "name": "Чужая программа",
+                    "profileUrl": "https://sdo.i-spo.ru/user/profile.php?id=404",
+                    "subjects": ["Y"], "programs": ["999"]}
+        self.save({"programs": self.roster, "syncedTeachers": {"schema": 1, "items": [teacher_a, bad_url, bad_prog]}})
+        stored = self.a.load_home_cache().get("syncedTeachers", {})
+        self.assertEqual(stored.get("items"), [teacher_a])
+        # Second account cannot read first account's teachers.
+        self.assertNotIn("syncedTeachers", self.b.load_home_cache())
+        # Partial update merges subjects and keeps prior teacher.
+        teacher_a_more = {**teacher_a, "subjects": ["Алгебра"]}
+        self.save({"syncedTeachers": {"schema": 1, "complete": False, "items": [teacher_a_more, teacher_b]}})
+        items = {x["userId"]: x for x in self.a.load_home_cache()["syncedTeachers"]["items"]}
+        self.assertEqual(set(items), {"101", "202"})
+        self.assertEqual(items["101"]["subjects"], ["Математика", "Алгебра"])
+        # Complete update prunes removed teacher.
+        self.save({"syncedTeachers": {"schema": 1, "complete": True, "items": [teacher_b]}})
+        self.assertEqual(self.a.load_home_cache()["syncedTeachers"]["items"], [teacher_b])
+        # Changing program roster drops teachers from removed programs.
+        self.save({"programs": [{"id": "55"}]})
+        self.assertNotIn("syncedTeachers", self.a.load_home_cache())
+
+    def test_synced_teachers_preserves_safe_avatar_only(self):
+        good = "https://sdo.i-spo.ru/pluginfile.php/101/user/icon/boost/f1?rev=7"
+        base = {"userId": "101", "name": "Преподаватель А",
+                "profileUrl": "https://sdo.i-spo.ru/user/profile.php?id=101",
+                "subjects": ["Математика"], "programs": ["41"]}
+        self.save({"programs": self.roster, "syncedTeachers": {"schema": 1, "items": [{**base, "avatar": good}]}})
+        self.assertEqual(self.a.load_home_cache()["syncedTeachers"]["items"][0]["avatar"], good)
+        for bad in ("https://evil.invalid/pluginfile.php/1/user/icon/f1", good + "&sesskey=secret",
+                    "https://sdo.i-spo.ru/other/path.png"):
+            self.save({"syncedTeachers": {"schema": 1, "complete": True, "items": [{**base, "avatar": bad}]}})
+            self.assertNotIn("avatar", self.a.load_home_cache()["syncedTeachers"]["items"][0])

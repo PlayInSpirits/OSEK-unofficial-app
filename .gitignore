@@ -17,3 +17,7 @@ build/
 .env
 
 /rust/target/
+graphify-out/
+AGENTS.md
+PROJECT_STATE.md
+OSEK-notebook.md

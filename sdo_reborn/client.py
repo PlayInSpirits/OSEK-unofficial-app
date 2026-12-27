@@ -268,7 +268,28 @@ class SDOClient:
         rows = data.get("conversations", [])
         if isinstance(own, dict) and own.get("id") and not any(row.get("id") == own["id"] for row in rows):
             rows.insert(0, own)
-        return [{"id": row.get("id"), "name": row.get("name") or "Сообщения себе", "unread": row.get("unreadcount", 0)} for row in rows if isinstance(row, dict) and row.get("id")]
+        items = []
+        for row in rows:
+            if not isinstance(row, dict) or not row.get("id"):
+                continue
+            other_id = None
+            avatar = _safe_avatar(row.get("imageurl"))
+            if row.get("type") == 1 and isinstance(row.get("members"), list):
+                for member in row["members"]:
+                    if isinstance(member, dict):
+                        mid = member.get("id")
+                        if type(mid) is int and mid > 0 and mid != user_id:
+                            other_id = mid
+                            if not avatar:
+                                avatar = _safe_avatar(member.get("profileimageurl") or member.get("profileimageurlsmall"))
+                            break
+            item = {"id": row.get("id"), "name": row.get("name") or "Сообщения себе", "unread": row.get("unreadcount", 0)}
+            if other_id is not None:
+                item["userId"] = other_id
+            if avatar:
+                item["avatar"] = avatar
+            items.append(item)
+        return items
 
     def conversation_messages(self, conversation_id: int) -> list[dict]:
         html, user_id = self._message_context()
@@ -309,6 +330,7 @@ class SDOClient:
                 rows.append({
                     "userId": person["id"], "id": direct, "name": person["fullname"],
                     "canMessage": bool(person.get("canmessage")), "isContact": group == "contacts",
+                    "avatar": _safe_avatar(person.get("profileimageurl") or person.get("profileimageurlsmall")),
                 })
         return rows
 
@@ -547,6 +569,16 @@ class SDOClient:
     def course_progress(self, course_url: str) -> dict:
         tracked = [item["completed"] for item in self.topics(course_url) if item.get("completed") is not None]
         return {"completed": sum(tracked), "total": len(tracked)}
+
+
+def _safe_avatar(raw) -> str:
+    if not isinstance(raw, str) or not raw:
+        return ""
+    try:
+        url = safe_url(raw)
+    except SDOError:
+        return ""
+    return url if urlparse(url).path.startswith(("/pluginfile.php/", "/theme/")) else ""
 
 
 def _parse_native(command, html):
