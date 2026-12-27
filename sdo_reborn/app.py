@@ -590,6 +590,7 @@ class Bridge:
                 logger.info("curriculum_loaded count=%d", len(items))
                 return {"ok": True, "items": list(items), "complete": getattr(items, "complete", False),
                         "semesters": getattr(items, "semesters", []), "selectedSemester": getattr(items, "selected", ""),
+                        "semesterPeriod": getattr(items, "semester_period", None),
                         "diagnostics": getattr(items, "diagnostics", {})}
         except DeferredRead:
             return deferred_result()

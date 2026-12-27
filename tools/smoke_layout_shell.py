@@ -44,7 +44,7 @@ for(const panel of cards.children){for(const kid of [...panel.children].filter(s
 separate([...cards.children]);separate([q('.study-hero'),cards,q('.dashboard-calendar')]);
 for(const sel of ['.study-hero h1','#home-program-name'])bounds(q(sel),q('.study-hero'));
 for(const el of A('.progress-heading,.aggregate-heading'))separate([...el.children]);
-const regions=A('#home-progress,#home-plan,#home-deadlines,#mini-events');
+const regions=A('#home-progress,#home-plan,#home-semester,#mini-events');
 for(const e of regions)if(e.clientHeight<Math.min(42,e.scrollHeight)||e.scrollWidth>e.clientWidth+1) fail.push(['unreadable region',e.id,e.clientHeight,e.scrollHeight,e.scrollWidth,e.clientWidth]);
 for(const e of A('.progress-course-name,.home-plan-row strong,#mini-events .internal-link,#home-program-name,#home-program-status')) {
  if(!shown(e)||!e.textContent)continue;
@@ -145,7 +145,7 @@ def main():
             assert not data['fail'],(key,theme,data)
             if out and not long and (w,h) in frame:p.screenshot(path=str(out/(frame[(w,h)]+'.png')))
             if out and (w,h,z)==(850,600,1.25):p.screenshot(path=str(out/'Home_text_125.png'))
-            for css in ['#home-progress .progress-row:last-child','#home-plan .home-plan-row:last-child','#home-deadlines > :last-child','#mini-events > :last-child']:
+            for css in ['#home-progress .progress-row:last-child','#home-plan .home-plan-row:last-child','#home-semester > :last-child','#mini-events > :last-child']:
                 assert p.evaluate(REACH,css),(key,'reach',css)
             navigation(p)
             if out and (w,h,z)==(320,568,1):

@@ -6,7 +6,7 @@ from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
 
 from bs4 import BeautifulSoup
 from .client import SDOError, safe_url
-from .plan_periods import DateMenu, merge_interval_rows, own_ids, period_route, visible_intervals
+from .plan_periods import DateMenu, merge_interval_rows, own_ids, period_route, semester_span, visible_intervals
 
 SEMESTER = re.compile(r"(?:выбран(?:ный)?\s*[:–—-]?\s*)?(?:семестр\s*№?\s*(\d{1,2})|(\d{1,2})\s*(?:-?[йый]+\s*)?семестр)(?:\s*\((?:выбран|текущий)\))?", re.I)
 PARAMS = {"sem", "semester", "semestr", "semesterid", "semester_id", "semestr_id", "term"}
@@ -72,11 +72,12 @@ def confirmed_row_key(row):
 
 
 class CurriculumRows(list):
-    def __init__(self, iterable=(), *, semesters=(), complete=False, selected=""):
+    def __init__(self, iterable=(), *, semesters=(), complete=False, selected="", semester_period=None):
         super().__init__(iterable)
         self.semesters = list(semesters)
         self.complete = complete
         self.selected = selected
+        self.semester_period = semester_period
         self.diagnostics = {}
         # Internal only; the Bridge exports list(items), not these routing hints.
         self.period_contexts = {}
@@ -583,8 +584,15 @@ def parse_plan(client, soup, pid, base, *, viewer="", only_context=None, only_se
     elif current:
         record(current,kind,"page")
         period=next(iter(current_periods or active),"")
+        span = semester_span(menu, period)
+        if span:
+            result.semester_period = {"semester": current, **span}
         if (not wanted or wanted==current) and period and viewer and _period_confirmation(nav,current,period,active):
             pending_intervals[current]=(period,menu,"page")
+    elif not wanted:
+        span = semester_span(menu)
+        if span:
+            result.semester_period = {"semester": "", **span}
     # Only already provided panels and explicit same-program, read-only links.
     semester_rows[current]=list(result)
     visited = {base}

@@ -156,9 +156,12 @@
                 <label id="nav-program-label" class="nav-program hidden"><span class="visually-hidden">Учебная программа</span><select id="nav-program"></select></label>
                 <p id="home-program-status" class="muted" role="status"></p>
               </section>
-              <section class="panel">
-                <h2 id="home-deadline-heading">Сроки заданий</h2>
-                <div id="home-deadlines" class="list dashboard-scroll" tabindex="0" role="region" aria-labelledby="home-deadline-heading"></div>
+              <section class="panel home-semester-panel">
+                <div class="semester-panel-head">
+                  <h2 id="home-semester-heading">Текущий семестр</h2>
+                  <span id="home-semester-badge" class="semester-badge hidden"></span>
+                </div>
+                <div id="home-semester" class="semester-panel-body dashboard-scroll" tabindex="0" role="region" aria-labelledby="home-semester-heading"></div>
               </section>
               <section class="panel">
                 <div class="aggregate-heading"><h2 id="home-progress-heading">Прогресс обучения</h2><span id="home-progress-total-value" class="progress-value"></span></div>

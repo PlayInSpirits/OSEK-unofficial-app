@@ -447,6 +447,7 @@ class StudentSections:
         merged.period_contexts.pop(semester,None)
         if semester in getattr(fresh,"period_contexts",{}):
             merged.period_contexts[semester]=fresh.period_contexts[semester]
+        merged.semester_period = getattr(fresh, "semester_period", None) or getattr(previous, "semester_period", None)
         self._curriculum[program]=(prior[0] if prior and not partial else float("-inf"),merged)
         out={"items":rows,"semester":state,"selectedSemester":getattr(fresh,"selected",""),"index":-1}
         if state["status"] not in ("loaded","partial") or not match:return out
