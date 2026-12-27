@@ -2,24 +2,46 @@
 
 from __future__ import annotations
 
+import json
 import re
+import subprocess
 import time
 from dataclasses import asdict, dataclass
-from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
 
 from .diagnostic_log import logger
-
+from .platforms import native
 
 BASE = "https://sdo.i-spo.ru"
 HOST = "sdo.i-spo.ru"
-USER_AGENT = "SDO-Reborn/0.1 (unofficial student desktop client)"
+USER_AGENT = "OSEK-Linux (unofficial student desktop client)"
+
+# Moodle dispatches these data reads as POST; never infer read-only from arbitrary
+# method names. Mutations/uploads and their redirects keep original semantics.
+_BACKGROUND_AJAX_READS = frozenset({
+    "core_calendar_get_action_events_by_timesort", "core_calendar_get_calendar_event_by_id",
+    "message_popup_get_popup_notifications", "message_popup_get_unread_popup_notification_count",
+    "core_message_get_conversations", "core_message_get_self_conversation",
+})
 
 
 class SDOError(Exception):
     """A deliberately non-sensitive error displayed to the user."""
+
+
+class CourseAccessRevoked(SDOError):
+    """The refreshed, fully verified portal scope no longer offers the exact link."""
+
+
+class SDONotFound(SDOError):
+    """The requested page was not found (may follow a successful POST redirect)."""
+
+
+class _AuthenticationRequired(SDOError):
+    """An HTTP authentication response that a safe read may retry once."""
 
 
 @dataclass
@@ -39,57 +61,109 @@ class Event:
     id: str = ""
 
 
-@dataclass
-class Assignment:
-    title: str
-    url: str
-
-
 def safe_url(value: str) -> str:
-    url = urljoin(BASE + "/", value)
-    parsed = urlparse(url)
-    if parsed.scheme != "https" or parsed.hostname != HOST or parsed.port is not None or parsed.username is not None:
+    if not isinstance(value, str) or not value.strip():
+        raise SDOError("Некорректная ссылка")
+    value = value.strip()
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise SDOError("Некорректная ссылка")
+    try:
+        url = urljoin(BASE + "/", value)
+        parsed = urlparse(url)
+        allowed = (parsed.scheme == "https" and parsed.hostname == HOST
+                   and parsed.port is None and parsed.username is None and parsed.password is None
+                   and parsed.netloc.casefold() == HOST)
+    except ValueError:
+        raise SDOError("Некорректная ссылка") from None
+    if not allowed:
         raise SDOError("Ссылка ведёт за пределы СДО")
     return url
 
 
+def student_card_notice(soup, program):
+    for modal in soup.select('.modal[data-open="1"]'):
+        button = modal.select_one('[okevent="local_edu/signmodal-signmodalESB"]')
+        title = modal.select_one('.modal-title')
+        body = modal.select_one('.modal-body')
+        if button is not None and not button.has_attr('disabled') and title and body:
+            return {"program": program, "title": title.get_text(" ", strip=True),
+                    "message": body.get_text(" ", strip=True)}
+    return None
+
+
 class SDOClient:
     def __init__(self):
+        self.before_background_read = None
+        self.pace_background_read = None
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": USER_AGENT})
         self.username: str | None = None
         self._password: str | None = None
         self._last_request = 0.0
         self.dashboard_html = ""
+        self._program_starts = {}
+        self._plan_identity = None  # short-lived and scoped to this authenticated client only
 
     def close(self):
+        self._plan_identity = None
+        self.dashboard_html = ""
         self._password = None
         self.session.close()
 
-    def _request(self, method: str, path: str, *, data=None, json=None, stream=False, headers=None) -> requests.Response:
+    def _request(self, method: str, path: str, *, data=None, json=None, stream=False, headers=None,
+                 readonly_ajax=False) -> requests.Response:
         url = safe_url(path)
-        for _ in range(6):
+        from .plan_periods import period_route
+        period_scope = period_route(url, BASE+"/") if method.upper()=="GET" and "periodid=" in url else None
+        # Only independent reads may yield. Login mutates cookies, uploads and
+        # every redirect from a POST are one atomic operation and never retried here.
+        path_only = urlparse(url).path
+        # A decorative course/avatar asset is also a bounded, discardable GET.
+        # Other streamed transfers (uploads, rendered documents) are unchanged.
+        independent_get = method == "GET" and (not stream or path_only.startswith(("/theme/", "/pluginfile.php/"))) and path_only != "/login/index.php"
+        policy = getattr(self, "before_background_read", None) if independent_get or readonly_ajax else None
+        for hop in range(6):
+            hop_policy = policy if independent_get or hop == 0 else None
+            if hop_policy:
+                hop_policy()
+            area = next((name for name in ("login", "course", "mod/quiz", "mod/assign", "mod/gbooks",
+                                            "pluginfile.php", "repository", "calendar", "message", "lib/ajax")
+                         if urlparse(url).path.startswith("/" + name)), "other")
             elapsed = time.monotonic() - self._last_request
             if elapsed < 0.5:
-                time.sleep(0.5 - elapsed)
+                pace = getattr(self, "pace_background_read", None) if hop_policy else None
+                (pace or time.sleep)(0.5 - elapsed)
             try:
                 started = time.monotonic()
+                timeout = hop_policy() if hop_policy else 20
                 response = self.session.request(
-                    method, url, data=data, json=json, timeout=20, allow_redirects=False,
+                    method, url, data=data, json=json, timeout=timeout, allow_redirects=False,
                     stream=stream, headers=headers,
                 )
             except requests.RequestException as error:
-                logger.warning("sdo_request_failed method=%s type=%s", method, type(error).__name__)
+                logger.warning("sdo_request_failed method=%s area=%s hop=%d ms=%d type=%s",
+                               method, area, hop, (time.monotonic() - started) * 1000, type(error).__name__)
                 raise SDOError("Не удалось связаться с СДО") from None
             logger.info(
-                "sdo_response method=%s status=%d ms=%d",
-                method, response.status_code, (time.monotonic() - started) * 1000,
+                "sdo_response method=%s area=%s hop=%d status=%d ms=%d",
+                method, area, hop, response.status_code, (time.monotonic() - started) * 1000,
             )
-            self._last_request = time.monotonic()
+            if (method.upper() == "GET" and urlparse(url).path == "/course/view.php"
+                    and not stream and response.status_code == 200 and not response.is_redirect):
+                self._last_request = started
+            else:
+                self._last_request = time.monotonic()
             if response.is_redirect:
                 location = response.headers.get("Location", "")
                 response.close()
                 url = safe_url(urljoin(url, location))
+                if period_scope:
+                    if urlparse(url).path == "/login/index.php":
+                        raise _AuthenticationRequired("Сессия СДО истекла")
+                    next_scope = period_route(url, BASE+"/")
+                    if not next_scope or next_scope[1][:3] != period_scope[1][:3] or (
+                            period_scope[1][3] and next_scope[1][3] != period_scope[1][3]):
+                        raise SDOError("СДО перенаправила чтение за пределы выбранного периода")
                 if response.status_code in (301, 302, 303) and method.upper() == "POST":
                     method, data, json = "GET", None, None
                     headers = None
@@ -98,7 +172,8 @@ class SDOClient:
                 continue
             if response.status_code >= 400:
                 response.close()
-                raise SDOError(f"СДО вернула ошибку HTTP {response.status_code}")
+                error = _AuthenticationRequired if response.status_code in (401, 403) else (SDONotFound if response.status_code == 404 else SDOError)
+                raise error(f"СДО вернула ошибку HTTP {response.status_code}")
             return response
         raise SDOError("Слишком много перенаправлений СДО")
 
@@ -110,12 +185,14 @@ class SDOClient:
         username = username.strip()
         if not username or not password:
             raise SDOError("Введите логин и пароль")
+        self._plan_identity = None
+        self.dashboard_html = ""
         self.session.cookies.clear()
-        page = BeautifulSoup(self._request("GET", "/login/index.php").text, "html.parser")
-        token = page.select_one('input[name="logintoken"]')
+        page = self._request("GET", "/login/index.php").text
+        token = _parse_native("parse-login-token", page)
         fields = {"username": username, "password": password}
-        if token:
-            fields["logintoken"] = token.get("value", "")
+        if token is not None:
+            fields["logintoken"] = token
         response = self._request("POST", "/login/index.php", data=fields)
         fields.clear()
         if not self._logged_in(response.text):
@@ -127,19 +204,29 @@ class SDOClient:
         return self._authenticated_response(path).text
 
     def _authenticated_response(self, path: str, *, headers=None) -> requests.Response:
-        response = self._request("GET", path, headers=headers)
-        if "/login/index.php" in response.url or not self._logged_in(response.text):
+        try:
+            response = self._request("GET", path, headers=headers)
+        except _AuthenticationRequired:
+            if not self.username or not self._password:
+                raise
+        else:
+            if urlparse(response.url).path != "/login/index.php" and self._logged_in(response.text):
+                return response
+            response.close()
             if not self.username or not self._password:
                 raise SDOError("Нужно войти в СДО")
-            self.login(self.username, self._password)
-            response = self._request("GET", path, headers=headers)
-            if not self._logged_in(response.text):
-                raise SDOError("Сессия СДО истекла")
+        self.login(self.username, self._password)
+        response = self._request("GET", path, headers=headers)
+        if urlparse(response.url).path == "/login/index.php" or not self._logged_in(response.text):
+            response.close()
+            raise SDOError("Сессия СДО истекла")
         return response
 
     def dashboard(self) -> dict:
         html = self._get("/my/")
         self.dashboard_html = html
+        from .plan_periods import own_ids
+        self._plan_identity = (self.username, time.monotonic(), own_ids(BeautifulSoup(html, "html.parser")))
         return {
             "courses": [asdict(item) for item in parse_courses(html)],
             "events": [], "deadlines": [], "notifications": [],
@@ -147,11 +234,11 @@ class SDOClient:
         }
 
     def dashboard_panel(self, panel):
+        if panel == "calendar":
+            return {"events": [asdict(item) for item in parse_events(self._get("/calendar/view.php?view=upcoming"))]}
         html = self.dashboard_html
         if not html:
             raise SDOError("Сначала загрузите главную страницу")
-        if panel == "calendar":
-            return {"events": [asdict(item) for item in parse_events(self._get("/calendar/view.php?view=upcoming"))]}
         if panel == "deadlines":
             return {"deadlines": self.deadlines(html)}
         if panel == "notifications":
@@ -161,13 +248,7 @@ class SDOClient:
 
     @staticmethod
     def profile(html: str) -> dict:
-        soup = BeautifulSoup(html, "html.parser")
-        name = soup.select_one(".usermenu .usertext")
-        avatar = soup.select_one(".usermenu img.userpicture")
-        return {
-            "name": name.get_text(" ", strip=True) if name else "",
-            "avatar": safe_url(avatar.get("src", "")) if avatar and avatar.get("src") else "",
-        }
+        return _parse_native("parse-profile", html)
 
     def _message_context(self):
         html = self._get("/message/index.php")
@@ -187,7 +268,28 @@ class SDOClient:
         rows = data.get("conversations", [])
         if isinstance(own, dict) and own.get("id") and not any(row.get("id") == own["id"] for row in rows):
             rows.insert(0, own)
-        return [{"id": row.get("id"), "name": row.get("name") or "Сообщения себе", "unread": row.get("unreadcount", 0)} for row in rows if isinstance(row, dict) and row.get("id")]
+        items = []
+        for row in rows:
+            if not isinstance(row, dict) or not row.get("id"):
+                continue
+            other_id = None
+            avatar = _safe_avatar(row.get("imageurl"))
+            if row.get("type") == 1 and isinstance(row.get("members"), list):
+                for member in row["members"]:
+                    if isinstance(member, dict):
+                        mid = member.get("id")
+                        if type(mid) is int and mid > 0 and mid != user_id:
+                            other_id = mid
+                            if not avatar:
+                                avatar = _safe_avatar(member.get("profileimageurl") or member.get("profileimageurlsmall"))
+                            break
+            item = {"id": row.get("id"), "name": row.get("name") or "Сообщения себе", "unread": row.get("unreadcount", 0)}
+            if other_id is not None:
+                item["userId"] = other_id
+            if avatar:
+                item["avatar"] = avatar
+            items.append(item)
+        return items
 
     def conversation_messages(self, conversation_id: int) -> list[dict]:
         html, user_id = self._message_context()
@@ -228,6 +330,7 @@ class SDOClient:
                 rows.append({
                     "userId": person["id"], "id": direct, "name": person["fullname"],
                     "canMessage": bool(person.get("canmessage")), "isContact": group == "contacts",
+                    "avatar": _safe_avatar(person.get("profileimageurl") or person.get("profileimageurlsmall")),
                 })
         return rows
 
@@ -249,45 +352,71 @@ class SDOClient:
         if not isinstance(data, list) or not data:
             raise SDOError("СДО не подтвердила отправку сообщения")
 
-    def curriculum(self, pid: str) -> list[dict]:
+    def _plan_viewer(self, soup, pid):
+        from .plan_periods import own_ids, period_route
+        if not self.username:
+            return ""
+        found = own_ids(soup)
+        snapshot = self._plan_identity
+        fresh = snapshot and snapshot[0] == self.username and time.monotonic()-snapshot[1] < 600
+        if fresh:
+            found |= snapshot[2]
+        if not found and not fresh and any(
+                (route:=period_route(a["href"], BASE+"/")) and route[1][0]==pid
+                for a in soup.select("a[href*='periodid='][href*='viewuser=']")):
+            # One ordinary authenticated dashboard read if the plan has no account chrome.
+            # Its own profile/notification marker, not a candidate viewuser, establishes identity.
+            try:
+                found = own_ids(BeautifulSoup(self._get("/my/"), "html.parser"))
+            except SDOError:
+                return ""
+            self._plan_identity = (self.username, time.monotonic(), found)
+        return next(iter(found)) if len(found)==1 else "!" if found else ""
+
+    def curriculum(self, pid: str, *, only_context=None, only_semester="") -> list[dict]:
         if not pid.isdecimal():
             raise SDOError("Некорректная учебная программа")
         soup = BeautifulSoup(self._get(f"/?pid={pid}"), "html.parser")
         result = []
-        for card in soup.select(".columnGrid"):
-            link = card.select_one('.columnGrid h5 a[href*="/course/view.php"]')
-            if not link:
-                continue
-            teacher = card.select_one(".course-teacher-plan-name")
-            teacher_link = teacher.select_one('a[href*="/user/profile.php"]') if teacher else None
-            avatar = card.select_one('img.userpicture[src]')
-            hours = card.select_one(".time-span")
-            control = card.select_one(".control-div")
-            grade = card.select_one(".rate-span")
-            try:
-                url = safe_url(link.get("href", ""))
-            except SDOError:
-                continue
-            teacher_url = ""
-            teacher_avatar = ""
-            try:
-                if teacher_link:
-                    teacher_url = safe_url(teacher_link["href"])
-                if avatar:
-                    teacher_avatar = safe_url(avatar["src"])
-            except SDOError:
-                logger.info("curriculum_teacher_link_unavailable")
-            result.append({
-                "title": link.get_text(" ", strip=True),
-                "teacher": teacher.get_text(" ", strip=True) if teacher else "",
-                "teacher_url": teacher_url,
-                "teacher_avatar": teacher_avatar,
-                "hours": hours.get_text(" ", strip=True) if hours else "",
-                "control": control.get_text(" ", strip=True) if control else "",
-                "grade": grade.get_text(" ", strip=True) if grade else "",
-                "url": url,
-            })
-        return result
+        notice = student_card_notice(soup, pid)
+        if notice:
+            result.append({"title": notice["title"], "student_card": notice})
+        if only_context is None and not only_semester:
+            self._program_starts.pop(pid, None)
+        for link in soup.select("a[href]"):
+            if link.get_text(" ", strip=True).casefold() == "начать обучение":
+                url = safe_url(link["href"])
+                if only_context is None and not only_semester:
+                    self._program_starts[pid] = url
+                return result + [{"title": "Начать обучение", "url": "", "start_program": pid}]
+        from .curriculum import parse_plan
+        parsed = parse_plan(self, soup, pid, safe_url(f"/?pid={pid}"), viewer=self._plan_viewer(soup, pid),
+                            only_context=only_context, only_semester=only_semester)
+        parsed[:0] = result
+        return parsed
+
+    def sign_student_card(self, pid):
+        if not isinstance(pid, str) or not pid.isdecimal():
+            raise SDOError("Некорректная учебная программа")
+        path = f"/?pid={pid}"
+        soup = BeautifulSoup(self._get(path), "html.parser")
+        if student_card_notice(soup, pid) is None:
+            return
+        # Match the site's signmodalESB action; never send it during page reads.
+        response = self._request("POST", "/local/edu/signmodal/signajax.php",
+                                 data={"action": "save_sign_esb_user"})
+        response.close()
+        soup = BeautifulSoup(self._get(path), "html.parser")
+        if student_card_notice(soup, pid) is not None:
+            raise SDOError("СДО пока не подтвердила подпись. Обновите учебный план перед повтором.")
+
+    def start_program(self, pid):
+        # Refresh the page so an expired link or session token is never replayed.
+        self.curriculum(pid)
+        url = self._program_starts.pop(pid, None)
+        if url is None:
+            raise SDOError("СДО больше не предлагает начать обучение. Обновите учебный план.")
+        self._get(url)
 
     def _ajax(self, page_html: str, method: str, args: dict, *, allow_empty=False):
         match = re.search(r'''["']?sesskey["']?\s*[:=]\s*["']?([a-zA-Z0-9]+)''', page_html)
@@ -296,7 +425,8 @@ class SDOClient:
         payload = [{"index": 0, "methodname": method, "args": args}]
         try:
             response = self._request(
-                "POST", f"/lib/ajax/service.php?sesskey={match.group(1)}&info={method}", json=payload
+                "POST", f"/lib/ajax/service.php?sesskey={match.group(1)}&info={method}", json=payload,
+                **({"readonly_ajax": True} if method in _BACKGROUND_AJAX_READS else {}),
             )
             result = response.json()
             if isinstance(result, list) and result and not result[0].get("error") and "data" in result[0]:
@@ -311,17 +441,7 @@ class SDOClient:
             my_html, "core_calendar_get_action_events_by_timesort",
             {"timesortfrom": int(time.time()), "timesortto": int(time.time()) + 90 * 86400, "limitnum": 30},
         )
-        if not isinstance(data, dict):
-            return []
-        events = data.get("events", [])
-        result = []
-        for event in events if isinstance(events, list) else []:
-            try:
-                url = safe_url(event.get("url", ""))
-            except SDOError:
-                continue
-            result.append({"title": str(event.get("name", "Задание")), "when": event.get("timesort"), "url": url})
-        return result
+        return _parse_native("parse-deadlines", json.dumps(data))
 
     def _notification_context(self):
         page = self._get("/message/output/popup/notifications.php")
@@ -339,26 +459,7 @@ class SDOClient:
         data = self._ajax(my_html, "message_popup_get_popup_notifications", {"useridto": user_id, "limit": 20, "offset": 0})
         if not isinstance(data, dict) or not isinstance(data.get("unreadcount"), int):
             raise SDOError("СДО не вернула состояние уведомлений")
-        result = []
-        for item in data.get("notifications", []):
-            if not isinstance(item, dict):
-                continue
-            subject = BeautifulSoup(str(item.get("subject", "Уведомление")), "html.parser").get_text(" ", strip=True)
-            url = item.get("contexturl") or item.get("url") or "/message/output/popup/notifications.php"
-            try:
-                url = safe_url(url)
-            except SDOError:
-                url = BASE + "/message/output/popup/notifications.php"
-            body = BeautifulSoup(
-                str(item.get("fullmessagehtml") or item.get("fullmessage") or ""),
-                "html.parser",
-            ).get_text("\n", strip=True)
-            result.append({
-                "id": item.get("id"), "read": bool(item.get("read") or item.get("timeread")),
-                "title": subject, "time": item.get("timecreated"),
-                "url": url, "body": body,
-            })
-        return {"items": result, "unread": data["unreadcount"]}
+        return _parse_native("parse-notifications", json.dumps(data))
 
     def notifications(self, my_html: str) -> list[dict]:
         return self.notification_snapshot(my_html)["items"]
@@ -371,11 +472,23 @@ class SDOClient:
         unread = self._ajax(page, "message_popup_get_unread_popup_notification_count", {"useridto": user_id})
         return {"unread": unread if isinstance(unread, int) else None}
 
-    def topics(self, course_url: str, html=None) -> list[dict]:
+    def topics(self, course_url: str, html=None, *, confirm_identity=False) -> list[dict]:
         parsed = urlparse(safe_url(course_url))
         if parsed.path != "/course/view.php" or not parse_qs(parsed.query).get("id"):
             raise SDOError("Некорректная ссылка на курс")
         soup = BeautifulSoup(self._get(course_url) if html is None else html, "html.parser")
+        if confirm_identity:
+            requested = parse_qs(parsed.query)["id"][0]
+            markers = {c[7:] for c in (soup.body.get("class",[]) if soup.body else [])
+                       if isinstance(c,str) and re.fullmatch(r"course-[0-9]+",c)}
+            canonical = soup.select_one("head link[rel~=canonical][href]")
+            if canonical:
+                route = urlparse(safe_url(urljoin(course_url, canonical["href"])))
+                if route.path != "/course/view.php":
+                    raise SDOError("СДО вернула другую страницу вместо предмета")
+                markers.update(parse_qs(route.query).get("id",[]))
+            if markers and markers != {requested}:
+                raise SDOError("СДО вернула страницу другого предмета")
         course = soup.select_one("#region-main .course-content")
         if not course:
             raise SDOError("СДО не вернула список тем этого курса")
@@ -404,7 +517,7 @@ class SDOClient:
             conditions = list(dict.fromkeys(row.get_text(" ", strip=True) for row in notice.select("li") if row.get_text(strip=True)))
             if not conditions:
                 conditions = [notice.get_text(" ", strip=True)]
-            if title and (module or re.search(r"тест|задание|экзамен|аттестаци", title, re.I)):
+            if title and (module or re.search(r"тест|задание|экзамен|аттестаци", title, re.IGNORECASE)):
                 if not module:
                     module = "quiz" if "тест" in title.casefold() else "assign"
                 restricted[id(activity)] = {"title": title, "url": "", "kind": module,
@@ -441,11 +554,13 @@ class SDOClient:
                 info = link.find_parent(class_="activity")
                 status = info.select_one(".automatic-completion-conditions") if info else None
                 completion = status.get_text(" ", strip=True) if status else ""
-                indicators = re.findall(r"(?:^|\s)(Выполнено|Сделать|Done|To do)\s*:", completion, re.IGNORECASE)
+                indicators = re.findall(r"(?:^|\s)(Не удалось выполнить|Выполнено|Надо сделать|Сделать|Done|To do|Failed)\s*:", completion, re.IGNORECASE)
                 completed = None if not indicators else all(
                     indicator.casefold() in {"выполнено", "done"} for indicator in indicators
                 )
+                grade = info.select_one(".activity-grade, [data-region='activity-grade']") if info else None
                 result.append({
+                    **({"grade": grade.get_text(" ", strip=True)} if grade else {}),
                     "title": title, "url": url, "kind": urlparse(url).path.split("/")[2],
                     "completion": completion, "completed": completed,
                 })
@@ -455,82 +570,28 @@ class SDOClient:
         tracked = [item["completed"] for item in self.topics(course_url) if item.get("completed") is not None]
         return {"completed": sum(tracked), "total": len(tracked)}
 
-    def assignments(self, course_url: str) -> list[dict]:
-        parsed = urlparse(safe_url(course_url))
-        if parsed.path != "/course/view.php" or not parse_qs(parsed.query).get("id"):
-            raise SDOError("Некорректная ссылка на курс")
-        soup = BeautifulSoup(self._get(course_url), "html.parser")
-        seen = set()
-        result = []
-        for a in soup.select('a[href*="/mod/assign/view.php"], a[href*="/mod/assignpractice/view.php"]'):
-            try:
-                url = safe_url(a.get("href", ""))
-            except SDOError:
-                continue
-            if url in seen:
-                continue
-            seen.add(url)
-            try:
-                opened = self._request("GET", url)
-            except SDOError:
-                continue
-            if urlparse(opened.url).path not in ("/mod/assign/view.php", "/mod/assignpractice/view.php"):
-                continue
-            result.append(asdict(Assignment(a.get_text(" ", strip=True) or a.get("title") or "Задание", url)))
-        return result
+
+def _safe_avatar(raw) -> str:
+    if not isinstance(raw, str) or not raw:
+        return ""
+    try:
+        url = safe_url(raw)
+    except SDOError:
+        return ""
+    return url if urlparse(url).path.startswith(("/pluginfile.php/", "/theme/")) else ""
+
+
+def _parse_native(command, html):
+    try:
+        return json.loads(native.run(command, data=html.encode()))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        logger.warning("sdo_parse_failed command=%s type=%s", command, type(error).__name__)
+        raise SDOError("Не удалось прочитать страницу СДО") from None
 
 
 def parse_courses(html: str) -> list[Course]:
-    soup = BeautifulSoup(html, "html.parser")
-    program_id = None
-    for a in soup.select('a[href*="/course/view.php?"]'):
-        try:
-            candidate = parse_qs(urlparse(safe_url(a.get("href", ""))).query).get("pid", [None])[0]
-            if candidate and candidate.isdecimal():
-                program_id = candidate
-                break
-        except SDOError:
-            continue
-    seen = set()
-    courses = []
-    for a in soup.select('a[href*="/course/view.php?id="]'):
-        try:
-            url = safe_url(a.get("href", ""))
-            parsed = urlparse(url)
-            params = parse_qs(parsed.query)
-            course_id = int(params["id"][0])
-            if program_id and "pid" not in params:
-                params["pid"] = [program_id]
-                url = urlunparse(parsed._replace(query=urlencode(params, doseq=True)))
-        except (SDOError, KeyError, ValueError, IndexError):
-            continue
-        title = a.get("title") or a.get_text(" ", strip=True)
-        if course_id in seen or not title:
-            continue
-        seen.add(course_id)
-        courses.append(Course(course_id, title, url))
-    return courses
+    return [Course(**row) for row in _parse_native("parse-courses", html)]
 
 
 def parse_events(html: str) -> list[Event]:
-    soup = BeautifulSoup(html, "html.parser")
-    result = []
-    for element in soup.select('[data-type="event"][data-event-id]'):
-        title = element.select_one("h3.name")
-        when_link = element.select_one('a[href*="calendar/view.php?view=day"]')
-        description = element.select_one(".description-content")
-        if not title or not when_link:
-            continue
-        try:
-            url = safe_url(when_link.get("href", ""))
-        except SDOError:
-            continue
-        result.append(Event(
-            title.get_text(" ", strip=True),
-            when_link.parent.get_text(" ", strip=True),
-            description.get_text(" ", strip=True) if description else "",
-            url,
-            element.get("data-event-eventtype", ""),
-            element.get("data-event-id", ""),
-        ))
-    return result
+    return [Event(**row) for row in _parse_native("parse-events", html)]

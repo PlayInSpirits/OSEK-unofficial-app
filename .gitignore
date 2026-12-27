@@ -10,7 +10,14 @@ __pycache__/
 dist/
 build/
 *.spec
+!tools/osek_linux.spec
 *.log
 *.db
 *.sqlite*
 .env
+
+/rust/target/
+graphify-out/
+AGENTS.md
+PROJECT_STATE.md
+OSEK-notebook.md
