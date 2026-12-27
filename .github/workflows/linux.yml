@@ -2,7 +2,7 @@ name: OSEK Linux CI
 
 on:
   push:
-    branches: [codex/linux]
+    branches: [codex/linux, main]
     tags: ['OSEK-v*']
   workflow_dispatch:
 
@@ -11,37 +11,47 @@ permissions:
 
 jobs:
   test:
-    if: github.repository == 'PlayInSpirits/OSEK-unofficial-app' && github.ref == 'refs/heads/codex/linux'
-    runs-on: [self-hosted, Linux, X64, osek-release]
+    if: github.repository == 'PlayInSpirits/OSEK-unofficial-app' && github.ref_type == 'branch'
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Set up Rust in the runner
-        run: rustup toolchain install stable --profile minimal --component rustfmt --no-self-update
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-venv python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 libwebkit2gtk-4.1-0 ffmpeg
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
       - name: Check Rust components
         run: |
-          cargo +stable fmt --manifest-path rust/Cargo.toml --check
-          cargo +stable test --locked --manifest-path rust/Cargo.toml
-          cargo +stable build --locked --release --manifest-path rust/Cargo.toml
+          cargo fmt --manifest-path rust/Cargo.toml --check
+          cargo test --locked --manifest-path rust/Cargo.toml
+          cargo build --locked --release --manifest-path rust/Cargo.toml
       - name: Check remaining desktop code
         run: |
-          /usr/bin/python -m venv --system-site-packages "$RUNNER_TEMP/osek-venv"
+          /usr/bin/python3 -m venv --system-site-packages "$RUNNER_TEMP/osek-venv"
           "$RUNNER_TEMP/osek-venv/bin/python" -m pip install -r requirements.txt
           "$RUNNER_TEMP/osek-venv/bin/python" -m unittest discover -s tests -v
           node --check web/app.js
 
   release:
     if: github.repository == 'PlayInSpirits/OSEK-unofficial-app' && github.ref_type == 'tag'
-    runs-on: [self-hosted, Linux, X64, osek-release]
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Set up Rust in the runner
-        run: rustup toolchain install stable --profile minimal --no-self-update
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-venv python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 libwebkit2gtk-4.1-0 ffmpeg
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
       - name: Read release version
         id: meta
         run: |
@@ -51,12 +61,12 @@ jobs:
           echo "short=${version%.0}" >> "$GITHUB_OUTPUT"
       - name: Build and verify Linux archive
         run: |
-          /usr/bin/python -m venv --system-site-packages "$RUNNER_TEMP/osek-release-venv"
+          /usr/bin/python3 -m venv --system-site-packages "$RUNNER_TEMP/osek-release-venv"
           "$RUNNER_TEMP/osek-release-venv/bin/python" -m pip install -r requirements.txt pyinstaller
           PATH="$RUNNER_TEMP/osek-release-venv/bin:$PATH" bash tools/build_linux.sh
       - name: Publish Linux archive to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name }}
+          tag_name: OSEK-v${{ steps.meta.outputs.short }}
           name: OSEK v${{ steps.meta.outputs.short }}
           files: dist/OSEK-Linux-v${{ steps.meta.outputs.version }}-x86_64.tar.gz

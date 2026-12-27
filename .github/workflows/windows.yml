@@ -1,0 +1,60 @@
+name: OSEK Windows Release
+
+on:
+  push:
+    tags: ['OSEK-v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: github.repository == 'PlayInSpirits/OSEK-unofficial-app'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Build Windows Rust core
+        run: cargo build --locked --release --manifest-path rust/Cargo.toml
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: 'x64'
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt py2exe pywin32 pywin32-ctypes
+      - name: Read release version
+        id: meta
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Raw web/version.txt).Trim()
+          $short = $version -replace '\.0$', ''
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "short=$short" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - name: Locate WebView2 runtime
+        id: wv2
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path "C:\Program Files (x86)\Microsoft\EdgeWebView\Application" -Filter msedgewebview2.exe -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $exe) { throw "msedgewebview2.exe not found on runner" }
+          "dir=$($exe.DirectoryName)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - name: Package Windows bundle
+        shell: pwsh
+        run: |
+          python tools/build_py2exe.py dist/OSEK-Windows "${{ steps.wv2.outputs.dir }}" "${{ steps.meta.outputs.short }}"
+          $zip = "dist/OSEK-Windows-v${{ steps.meta.outputs.short }}.zip"
+          if (Test-Path $zip) { Remove-Item $zip -Force }
+          Compress-Archive -Path "dist/OSEK-Windows/*" -DestinationPath $zip
+      - name: Publish Windows archive to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: OSEK-v${{ steps.meta.outputs.short }}
+          name: OSEK v${{ steps.meta.outputs.short }}
+          files: dist/OSEK-Windows-v${{ steps.meta.outputs.short }}.zip
