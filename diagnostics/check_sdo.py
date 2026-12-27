@@ -81,6 +81,18 @@ def check_ajax(opener, sesskey: str, name: str, arguments: dict) -> str:
         return f"ошибка Moodle: {code}"
     data = item.get("data")
     if isinstance(data, dict):
+        if "events" in data and isinstance(data["events"], list):
+            events = data["events"]
+            detail = f"работает; событий: {len(events)}"
+            if events and isinstance(events[0], dict):
+                sample = events[0]
+                action = sample.get("action")
+                flags = [key for key in ("url", "viewurl", "timesort", "formattedtime", "timestart") if sample.get(key)]
+                if isinstance(action, dict) and action.get("url"):
+                    flags.append("action.url")
+                if flags:
+                    detail += "; поля первого: " + ", ".join(flags)
+            return detail
         return "работает; поля: " + ", ".join(sorted(data.keys())[:12])
     if isinstance(data, list):
         return f"работает; элементов: {len(data)}"
@@ -117,9 +129,11 @@ def main() -> int:
         user_id = notification_page.user_id
         if user_id is None:
             print("ID пользователя на странице уведомлений не найден; проверка уведомлений пропущена.")
+        now = int(time.time())
         checks = [
             ("Курсы", "core_course_get_enrolled_courses_by_timeline_classification", {"classification": "all", "limit": 0, "offset": 0}),
-            ("Сроки", "core_calendar_get_action_events_by_timesort", {"timesortfrom": int(time.time()), "timesortto": int(time.time()) + 90 * 86400, "limitnum": 20}),
+            ("Сроки (90 дн.)", "core_calendar_get_action_events_by_timesort", {"timesortfrom": now, "timesortto": now + 90 * 86400, "limitnum": 30}),
+            ("Сроки (с просроченными)", "core_calendar_get_action_events_by_timesort", {"timesortfrom": now - 180 * 86400, "timesortto": now + 180 * 86400, "limitnum": 30}),
         ]
         if user_id is not None:
             checks.append(("Уведомления", "message_popup_get_popup_notifications", {"useridto": user_id, "limit": 20, "offset": 0}))

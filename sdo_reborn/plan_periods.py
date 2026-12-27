@@ -1,13 +1,29 @@
 """Read-only, account-scoped semester links explicitly supplied by the college UI."""
 import re
 from collections import Counter, defaultdict
+from datetime import date
 from dataclasses import dataclass, field
 from urllib.parse import parse_qs, urljoin, urlparse, urlunparse
 from .client import BASE, SDOError, safe_url
 
 ID = re.compile(r"[1-9][0-9]{0,15}\Z")
 DATES = re.compile(r"\d{2}\.\d{2}\.\d{4}\s*[-–—]\s*\d{2}\.\d{2}\.\d{4}\Z")
+DATE_PARTS = re.compile(r"(\d{2})\.(\d{2})\.(\d{4})\s*[-–—]\s*(\d{2})\.(\d{2})\.(\d{4})\Z")
 INTERVALS = ".eduplan-header .header-btns .frame.jce ul.slidee li a[href]"
+
+
+def _parse_date_range(raw):
+    match = DATE_PARTS.fullmatch(str(raw or "").strip())
+    if not match:
+        return None
+    try:
+        start = date(int(match.group(3)), int(match.group(2)), int(match.group(1)))
+        end = date(int(match.group(6)), int(match.group(5)), int(match.group(4)))
+    except ValueError:
+        return None
+    if not (2000 <= start.year <= 2100 and 2000 <= end.year <= 2100 and start <= end):
+        return None
+    return start, end
 
 
 def own_ids(soup):
@@ -52,11 +68,20 @@ def period_route(raw, base):
 class DateMenu:
     links: dict = field(default_factory=lambda:defaultdict(dict))
     active: set = field(default_factory=set)
+    ranges: dict = field(default_factory=lambda:defaultdict(list))
+    active_ranges: list = field(default_factory=list)
     unverified: bool = False
 
     @property
     def active_periods(self):
         return {p for p,i in self.active}
+
+
+def semester_span(menu, period=""):
+    spans = menu.ranges.get(period) if period and menu.ranges.get(period) else menu.active_ranges
+    if not spans:
+        return None
+    return {"start": min(s for s, _ in spans).isoformat(), "end": max(e for _, e in spans).isoformat()}
 
 
 def visible_intervals(page, pid, viewer, base, is_hidden, disabled):
@@ -68,6 +93,12 @@ def visible_intervals(page, pid, viewer, base, is_hidden, disabled):
         parsed = period_route(a.get("href"),base)
         valid = parsed and parsed[1][:2] == (pid,viewer) and parsed[1][3]
         current="active" in a.find_parent("li").get("class", [])
+        span = _parse_date_range(a.get_text(" ", strip=True))
+        if span:
+            if valid:
+                menu.ranges[parsed[1][2]].append(span)
+            if current and (valid or not parsed):
+                menu.active_ranges.append(span)
         if current:
             menu.active.add(parsed[1][2:] if valid else ("",""))
         if disabled(a) or a.has_attr("onclick"):
@@ -78,6 +109,19 @@ def visible_intervals(page, pid, viewer, base, is_hidden, disabled):
             menu.links[period].setdefault(interval,parsed[0])
         else:
             menu.unverified=True
+    if not menu.active_ranges:
+        for li in page.select(".eduplan-header .header-btns .frame.jce ul.slidee li.active"):
+            if is_hidden(li):
+                continue
+            span = _parse_date_range(li.get_text(" ", strip=True))
+            if not span:
+                continue
+            anchor = li.select_one("a[href]")
+            if anchor is not None:
+                parsed = period_route(anchor.get("href"), base)
+                if parsed and parsed[1][:2] != (pid, viewer):
+                    continue
+            menu.active_ranges.append(span)
     return menu
 
 

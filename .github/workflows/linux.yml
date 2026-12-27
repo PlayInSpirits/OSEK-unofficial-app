@@ -3,10 +3,11 @@ name: OSEK Linux CI
 on:
   push:
     branches: [codex/linux]
+    tags: ['OSEK-v*']
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   test:
@@ -30,3 +31,32 @@ jobs:
           "$RUNNER_TEMP/osek-venv/bin/python" -m pip install -r requirements.txt
           "$RUNNER_TEMP/osek-venv/bin/python" -m unittest discover -s tests -v
           node --check web/app.js
+
+  release:
+    if: github.repository == 'PlayInSpirits/OSEK-unofficial-app' && github.ref_type == 'tag'
+    runs-on: [self-hosted, Linux, X64, osek-release]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up Rust in the runner
+        run: rustup toolchain install stable --profile minimal --no-self-update
+      - name: Read release version
+        id: meta
+        run: |
+          version=$(<web/version.txt)
+          version=${version%$'\r'}
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "short=${version%.0}" >> "$GITHUB_OUTPUT"
+      - name: Build and verify Linux archive
+        run: |
+          /usr/bin/python -m venv --system-site-packages "$RUNNER_TEMP/osek-release-venv"
+          "$RUNNER_TEMP/osek-release-venv/bin/python" -m pip install -r requirements.txt pyinstaller
+          PATH="$RUNNER_TEMP/osek-release-venv/bin:$PATH" bash tools/build_linux.sh
+      - name: Publish Linux archive to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: OSEK v${{ steps.meta.outputs.short }}
+          files: dist/OSEK-Linux-v${{ steps.meta.outputs.version }}-x86_64.tar.gz

@@ -823,15 +823,19 @@ async function generateSectionSummaries(topics, updateStatus) {
       lookupError ||= error.message;
     }
   }
-  if (!missing.length && !saved.size) return {ok: false, error: lookupError || 'В разделе нет доступного текста или PDF.'};
+  if (!missing.length && !saved.size) {
+    playInterfaceSound('error');
+    return {ok: false, error: lookupError || 'В разделе нет доступного текста или PDF.'};
+  }
   let generated = {ok: true, data: []};
   if (missing.length) {
     generated = await withElapsedTime(updateStatus, 'Gemini готовит конспект',
       () => api.study_pdf_topics(missing, 'generate'));
   }
-  if (!generated.ok) return generated;
+  if (!generated.ok) { playInterfaceSound('error'); return generated; }
   if (generated.data.some(item => item.markdown)) playInterfaceSound('ready');
   const count = saved.size + generated.data.filter(item => item.markdown).length;
+  if (!count) playInterfaceSound('error');
   const warning = [lookupError, ...generated.data.map(item => item.warning)].filter(Boolean).join(' ');
   const notice = [`PDF-конспекты доступны: ${count} из ${topics.length}.`, warning].filter(Boolean).join(' ');
   return {ok: count > 0, data: count === topics.length, error: warning || 'Gemini не смог прочитать материалы.', notice};
@@ -1366,6 +1370,7 @@ function addStudyButton(parent, title, request, apply, isQuestion = false) {
       apply(result.data);
       status.textContent = result.notice || (result.cached ? 'Сохранённая рекомендация ИИ' : 'Рекомендация ИИ');
     } catch (error) {
+      if (account === accountVersion) playInterfaceSound('error');
       status.textContent = error.message;
     } finally {
       if (isQuestion) {
@@ -1563,6 +1568,7 @@ function assignmentDraftButton(reading, status, essayForm, output, rules) {
           (/\.zip/i.test(rules) ? 'Упакуйте PDF в ZIP.' : 'Сократите документ перед отправкой.');
       }
     } catch (error) {
+      if (account === accountVersion) playInterfaceSound('error');
       status.textContent = error.message;
     } finally {
       activityRequests -= 1;notifyStudyLane();
@@ -2356,7 +2362,7 @@ function renderProfile(data) {
 }
 function renderItems(parent, items, kind, follow = (url, title) => openMaterial(url, title)) {
   parent.replaceChildren();
-  if (!items.length) { empty(parent, kind === 'deadline' ? 'Сроки пока недоступны. Проверьте задания в разделе «Курсы».' : 'Пока ничего нет.'); return; }
+  if (!items.length) { empty(parent, 'Пока ничего нет.'); return; }
   for (const item of items) {
     if (item.kind === 'раздел') {
       parent.append(element('h3', 'topic-section-title', item.title));
@@ -2413,7 +2419,6 @@ function render(preserveNotificationList=false) {
   renderNotificationCount();
   renderMiniCalendar();
   showHomeLearning($('nav-program').value);
-  renderItems($('home-deadlines'), model.deadlines, 'deadline');
   if(!preserveNotificationList) renderItems($('notifications-list'), model.notifications, 'notification');
   paintCourseCatalog();
 }
@@ -2619,13 +2624,103 @@ function savedSemesterMenu(raw) {
   }
   return {semesters:[...safe.values()],selectedSemester:safe.has(raw.selectedSemester)?raw.selectedSemester:''};
 }
+function safeSemesterPeriod(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const iso = v => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v);
+  if (!iso(raw.start) || !iso(raw.end)) return null;
+  const toUtc = v => {
+    const [y, m, d] = v.split('-').map(Number);
+    const t = Date.UTC(y, m - 1, d);
+    const dt = new Date(t);
+    return (y >= 2000 && y <= 2100 && dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d) ? t : NaN;
+  };
+  const startUtc = toUtc(raw.start), endUtc = toUtc(raw.end);
+  if (!Number.isFinite(startUtc) || !Number.isFinite(endUtc) || startUtc > endUtc) return null;
+  const sem = typeof raw.semester === 'string' && /^[1-9]\d?$/.test(raw.semester) ? raw.semester : '';
+  return {semester: sem, start: raw.start, end: raw.end};
+}
+function pluralDays(n) {
+  const abs = Math.abs(n), m100 = abs % 100, m10 = abs % 10;
+  if (m100 >= 11 && m100 <= 14) return 'дней';
+  if (m10 === 1) return 'день';
+  if (m10 >= 2 && m10 <= 4) return 'дня';
+  return 'дней';
+}
+function formatShortDateRu(iso) {
+  const [y, m, d] = iso.split('-');
+  return `${d}.${m}.${y}`;
+}
+function renderHomeSemester(id, failure = false) {
+  const box = $('home-semester'), badge = $('home-semester-badge');
+  if (!box || !badge) return;
+  const meta = id ? catalogMeta(id) : null;
+  const period = safeSemesterPeriod(meta?.semesterPeriod);
+  const semNum = period?.semester || meta?.selectedSemester || '';
+  if (semNum) { badge.textContent = 'Семестр ' + semNum; badge.classList.remove('hidden'); }
+  else { badge.textContent = ''; badge.classList.add('hidden'); }
+  box.replaceChildren();
+  if (period) {
+    const toUtc = v => { const [y, m, d] = v.split('-').map(Number); return Date.UTC(y, m - 1, d); };
+    const now = new Date();
+    const todayUtc = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+    const startUtc = toUtc(period.start), endUtc = toUtc(period.end);
+    const dayMs = 86_400_000;
+    const totalDays = Math.max(1, Math.round((endUtc - startUtc) / dayMs) + 1);
+    let pct, leftText, rightText;
+    if (todayUtc < startUtc) {
+      const until = Math.round((startUtc - todayUtc) / dayMs);
+      pct = 0;
+      leftText = `Начнётся через ${until} ${pluralDays(until)}`;
+      rightText = `Всего ${totalDays} дн.`;
+    } else if (todayUtc > endUtc) {
+      pct = 100;
+      leftText = 'Семестр завершён';
+      rightText = `${totalDays} из ${totalDays} дн.`;
+    } else {
+      const elapsed = Math.min(totalDays, Math.round((todayUtc - startUtc) / dayMs) + 1);
+      const remaining = Math.max(0, totalDays - elapsed);
+      pct = Math.min(100, Math.max(0, Math.round((elapsed / totalDays) * 100)));
+      leftText = remaining === 0 ? 'Последний день'
+        : `${(remaining % 10 === 1 && remaining % 100 !== 11) ? 'Остался' : 'Осталось'} ${remaining} ${pluralDays(remaining)}`;
+      rightText = `${elapsed} из ${totalDays} дн.`;
+    }
+    const dates = element('div', 'semester-dates', `${formatShortDateRu(period.start)} – ${formatShortDateRu(period.end)}`);
+    const meterWrap = element('div', 'semester-meter-wrap');
+    const meterHead = element('div', 'semester-meter-head');
+    meterHead.append(element('span', '', 'Прошло времени'), element('strong', '', `${pct}%`));
+    const bar = element('div', 'progress-total semester-progress-bar');
+    bar.setAttribute('role', 'progressbar');
+    bar.setAttribute('aria-label', 'Прошло времени семестра');
+    bar.setAttribute('aria-valuemin', '0');
+    bar.setAttribute('aria-valuemax', '100');
+    bar.setAttribute('aria-valuenow', String(pct));
+    const fill = element('span');
+    fill.style.width = pct + '%';
+    bar.append(fill);
+    meterWrap.append(meterHead, bar);
+    const foot = element('div', 'semester-foot');
+    foot.append(element('span', 'semester-remaining', leftText), element('span', 'semester-days', rightText));
+    box.append(dates, meterWrap, foot);
+    return;
+  }
+  const {rows} = id ? displayPlan(id) : {rows: null};
+  const failed = failure || programsUnavailable || (id && planFailures.has(id));
+  if ((!id && !cachedPrograms.length) || !Array.isArray(rows)) {
+    empty(box, failed ? 'Не удалось загрузить сроки семестра.' : serverLoading);
+    return;
+  }
+  empty(box, 'Даты текущего семестра в СДО не указаны.');
+}
 function catalogMeta(id) {
   const saved=savedSemesterMenu(planPresentation.get(id)),live=planMeta.get(id);
-  if(!live || live.stale) return saved;
+  const savedPeriod=safeSemesterPeriod(planPresentation.get(id)?.semesterPeriod);
+  if(!live || live.stale) return {...saved,...(savedPeriod?{semesterPeriod:savedPeriod}:{})};
   if(live.complete) return live;
   const states=new Map((saved.semesters || []).map(x=>[x.semester,x]));
   for(const x of live.semesters || []) states.set(x.semester,x);
-  return {...live,semesters:[...states.values()],selectedSemester:live.selectedSemester || saved.selectedSemester};
+  const period=safeSemesterPeriod(live.semesterPeriod) || savedPeriod;
+  return {...live,semesters:[...states.values()],selectedSemester:live.selectedSemester || saved.selectedSemester,
+    ...(period?{semesterPeriod:period}:{})};
 }
 function restorePlanPresentation(raw) {
   planPresentation.clear();
@@ -2636,7 +2731,8 @@ function restorePlanPresentation(raw) {
         !Array.isArray(plan.rows) || plan.rows.length>10000 || planPresentation.has(plan.program)) continue;
     const rows=plan.rows.map(r=>presentationRow(r,true));
     if (rows.some(r=>!r) || (!rows.length && !plan.complete)) continue;
-    planPresentation.set(plan.program,{program:plan.program,time:plan.time,complete:plan.complete,rows,...savedSemesterMenu(plan)});
+    const semesterPeriod=safeSemesterPeriod(plan.semesterPeriod);
+    planPresentation.set(plan.program,{program:plan.program,time:plan.time,complete:plan.complete,rows,...savedSemesterMenu(plan),...(semesterPeriod?{semesterPeriod}:{})});
   }
   syncCurriculumTeachers();
 }
@@ -2663,7 +2759,8 @@ function rememberLivePlan(id) {
   }
   // An incomplete read must not erase a better saved plan. A confirmed, now-empty plan may replace it.
   if (!meta.complete && (!rows.length || previous && (previous.complete || previous.rows.length>rows.length))) return;
-  planPresentation.set(id,{program:id,time:planTimes.get(id),complete:!!meta.complete,rows,...savedSemesterMenu(meta)});
+  const semesterPeriod=safeSemesterPeriod(meta.semesterPeriod);
+  planPresentation.set(id,{program:id,time:planTimes.get(id),complete:!!meta.complete,rows,...savedSemesterMenu(meta),...(semesterPeriod?{semesterPeriod}:{})});
 }
 function storeCourseMeasurement(key,data,time) {
   const num=key.split('?id=')[1]; if(!num) return;
@@ -2693,6 +2790,7 @@ function displayPlan(id) {
   return {rows:[...real,...missing.map(asSaved)],used:missing.length>0,time:saved.time};
 }
 function showHomeLearning(id, failure=false) {
+  renderHomeSemester(id, failure);
   const {rows,used,time}=displayPlan(id), plan=$('home-plan'), note=$('home-plan-cache-state');
   const failed=failure || programsUnavailable || planFailures.has(id);
   note.textContent=used && failed ? 'Не удалось обновить.' : '';
@@ -3037,7 +3135,7 @@ async function refreshCourseCatalog() {
 function applyProgramPlan(id,result,preservePresentation=false) {
   if (!result.ok || !Array.isArray(result.items)) throw Error(result.error || 'Учебный план недоступен');
   const previous = homePlanCache.get(id);
-  const meta = {complete:result.complete === true, stale:result.stale === true, diagnostics:safePlanDiagnostics(result.diagnostics), selectedSemester:String(result.selectedSemester || ''), semesters:Array.isArray(result.semesters) ? result.semesters : []};
+  const meta = {complete:result.complete === true, stale:result.stale === true, diagnostics:safePlanDiagnostics(result.diagnostics), selectedSemester:String(result.selectedSemester || ''), semesters:Array.isArray(result.semesters) ? result.semesters : [], semesterPeriod:safeSemesterPeriod(result.semesterPeriod)};
   const changed = !previous || JSON.stringify(previous) !== JSON.stringify(result.items)
     || planFailures.has(id) || JSON.stringify(planMeta.get(id)) !== JSON.stringify(meta);
   if (changed) homePlanCache.set(id, result.items);
@@ -3839,6 +3937,7 @@ async function signedIn(result) {
   document.querySelector('.student-card-dialog[open]')?.close();
   homePlanCache.clear(); progressRows.clear(); progressCache.clear(); $('home-plan').replaceChildren();
   $('home-progress').replaceChildren(); $('home-plan-cache-state').classList.add('hidden');
+  $('home-semester').replaceChildren(); $('home-semester-badge').classList.add('hidden');
   const cache = await window.pywebview.api.load_home_cache?.(result.username).catch(() => ({})) || {};
   if (account !== accountVersion) return;
   courseGrades.clear();
@@ -3951,9 +4050,8 @@ async function refreshSignedIn(account, cachedDashboard) {
 async function loadDashboardPanels(account) {
   const api = window.pywebview.api;
   if (!api.dashboard_panel) return;
-  if (!cachedPanels.deadlines) empty($('home-deadlines'), serverLoading);
   // Older compatible bridges have no native inbox registration; keep their original first read.
-  const panels=api.begin_inbox_sync?['deadlines']:['deadlines','calendar','notifications'];
+  const panels=api.begin_inbox_sync?[]:['calendar','notifications'];
   for (const panel of panels) {
     if (account !== accountVersion) break;
     try {
@@ -3963,11 +4061,9 @@ async function loadDashboardPanels(account) {
       Object.assign(model, result.data);
       if (panel !== 'notifications') { cachedPanels[panel] = result.data; scheduleHomeCache(); }
       if (panel === 'calendar') renderMiniCalendar();
-      if (panel === 'deadlines') renderItems($('home-deadlines'), model.deadlines, 'deadline');
       if (panel === 'notifications') {renderNotificationCount();renderItems($('notifications-list'),model.notifications,'notification');}
     } catch (error) {
       if (account !== accountVersion) break;
-      if (panel === 'deadlines' && !cachedPanels.deadlines) empty($('home-deadlines'), error.message);
       if (panel === 'notifications') empty($('notifications-list'), error.message);
     }
   }
@@ -4580,6 +4676,8 @@ $('logout').addEventListener('click', async () => {
   progressRows.clear();
   progressCache.clear();
   homePlanCache.clear();
+  $('home-semester').replaceChildren();
+  $('home-semester-badge').classList.add('hidden');
   sectionCache.clear();
   readerAssets.clear();
   readerAssetBytes = 0;

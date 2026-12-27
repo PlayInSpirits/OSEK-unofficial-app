@@ -196,7 +196,7 @@ class StudyAI:
             body = {"systemInstruction": {"parts": [{"text": prompt}]},
                     "contents": [{"parts": input_parts}], "generationConfig": generation}
             delays = (0, 6, 9, 12, 15)
-            read_timeout = 300 if kind == "pdf_topics" else 150 if attachments or kind in {"quiz", "assignment"} else 45
+            read_timeout = 300 if kind == "pdf_topics" else 420 if attachments or kind in {"quiz", "assignment"} else 45
             for attempt, delay in enumerate(delays, 1):
                 if delay:
                     time.sleep(delay)

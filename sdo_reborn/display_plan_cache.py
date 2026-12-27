@@ -1,5 +1,6 @@
 """Private, read-only presentation of a student's last curriculum. Never an access cache."""
 from collections import Counter
+from datetime import date
 import os
 import re
 import stat
@@ -8,6 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 
 ID = re.compile(r"[1-9][0-9]{0,15}\Z")
 SEMESTER = re.compile(r"[1-9][0-9]?\Z")
+ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}\Z")
 STATUSES = {"active", "completed", "debt", "overdue", "unknown"}
 MAX_PLANS, MAX_ROWS = 192, 5000
 NOT_TEXT = re.compile(r"(?:[\x00-\x1f\x7f]|<[^>]*>|://|(?:javascript|data|mailto|file):|(?:^|\s)Bearer\s+|/(?:course|user|login)/\w+\.php|\b(?:sesskey|token|password)=)", re.I)
@@ -96,6 +98,24 @@ def _menu(raw):
             "selectedSemester":selected if isinstance(selected,str) and selected in states else ""}
 
 
+def _semester_period(raw):
+    if not isinstance(raw, dict):
+        return None
+    start, end = raw.get("start"), raw.get("end")
+    sem = raw.get("semester", "")
+    if (not isinstance(start, str) or not isinstance(end, str)
+            or not ISO_DATE.fullmatch(start) or not ISO_DATE.fullmatch(end)
+            or not isinstance(sem, str) or (sem and not SEMESTER.fullmatch(sem))):
+        return None
+    try:
+        s, e = date.fromisoformat(start), date.fromisoformat(end)
+    except ValueError:
+        return None
+    if not (2000 <= s.year <= 2100 and 2000 <= e.year <= 2100 and s <= e):
+        return None
+    return {"semester": sem, "start": start, "end": end}
+
+
 def _plans(value, programs, now):
     if (not isinstance(value,dict) or type(value.get("schema")) is not int or value["schema"]!=1
             or not isinstance(value.get("plans"),list) or len(value["plans"])>MAX_PLANS or not isinstance(programs,list)):
@@ -117,7 +137,11 @@ def _plans(value, programs, now):
         # Never pass off missing/corrupt rows as a complete plan.
         if any(r is None for r in rows):continue
         if not rows and not raw["complete"]:continue
-        plans[pid]={"program":pid,"time":raw["time"],"complete":raw["complete"],"rows":rows,**_menu(raw)}
+        plan = {"program":pid,"time":raw["time"],"complete":raw["complete"],"rows":rows,**_menu(raw)}
+        period = _semester_period(raw.get("semesterPeriod"))
+        if period is not None:
+            plan["semesterPeriod"] = period
+        plans[pid] = plan
     for pid in duplicates:plans.pop(pid,None)
     return plans
 
