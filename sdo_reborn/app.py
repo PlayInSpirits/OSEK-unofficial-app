@@ -561,9 +561,9 @@ class Bridge:
             return self._section_operation("sign_student_card", self.student_sections.sign_student_card,
                                            program, priority=ACTIVE_WORK)
 
-    def saved_plan_target(self, owner, program, semester, descriptor):
+    def saved_plan_target(self, owner, program, semester, descriptor, include_content=True):
         return self._section_operation("saved_plan_target", self.student_sections.saved_target,
-                                       owner, program, semester, descriptor, priority=NAVIGATION)
+                                       owner, program, semester, descriptor, bool(include_content), priority=NAVIGATION)
 
     def open_saved_link(self, owner, program, semester, descriptor):
         def follow():

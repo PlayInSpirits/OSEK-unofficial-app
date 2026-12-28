@@ -2879,6 +2879,51 @@ function savedTargetLink(item,kind) {
   link.dataset.savedTarget=kind;
   return link;
 }
+function applyVerifiedSemesterScope(id, sem, scope) {
+  const partial = scope?.semester?.status === 'partial';
+  if (!scope || String(scope.semester?.semester) !== sem ||
+      !(partial || ['loaded', 'locked', 'empty'].includes(scope.semester.status)) ||
+      (partial && (scope.index !== 0 || scope.items?.length !== 1)) ||
+      !Array.isArray(scope.items) ||
+      scope.items.some(r => r.stale || String(r.program) !== id || String(r.semester) !== sem)) {
+    throw Error('Не удалось подтвердить данные этого семестра.');
+  }
+  const previous = homePlanCache.get(id) || [], meta = planMeta.get(id);
+  const complete = !partial && meta?.complete === true && !meta.stale;
+  verifiedClicks.set(id, (verifiedClicks.get(id) || 0) + 1);
+  // Refresh only the semester the portal actually returned. Other semesters, program
+  // completeness and the time of the last full plan refresh are not inferred from a click.
+  const priorTime = planTimes.get(id), saved = planPresentation.get(id);
+  const semesterPeriod = safeSemesterPeriod(scope.semesterPeriod) ||
+    safeSemesterPeriod(meta?.semesterPeriod) || safeSemesterPeriod(saved?.semesterPeriod);
+  const rows = applyProgramPlan(id, {
+    ok: true, complete, selectedSemester: scope.selectedSemester,
+    semesters: [...(meta?.semesters || []).filter(r => String(r.semester) !== sem), scope.semester],
+    items: [...previous.filter(r => String(r.semester) !== sem), ...scope.items],
+    diagnostics: meta?.diagnostics,
+    ...(semesterPeriod ? {semesterPeriod} : {}),
+  }, partial);
+  if (priorTime && !partial) planTimes.set(id, priorTime); else planTimes.delete(id);
+  if (saved && !partial) {
+    // Persist actual removals in a verified semester, even if other semesters were not read now.
+    // Carry numerical measurements only by the same immutable course + status, never a URL/grant.
+    const old = saved.rows.filter(r => r.semester === sem);
+    const refreshed = scope.items.map(r => presentationRow(r)).filter(Boolean);
+    for (const row of refreshed) {
+      const masses = old.filter(r => r.courseId && r.courseId === row.courseId && r.status === row.status);
+      if (masses.length === 1 && masses[0].progress) row.progress = masses[0].progress;
+    }
+    const pastMenu = savedSemesterMenu(saved);
+    const semesters = [...(pastMenu.semesters || []).filter(r => r.semester !== sem), scope.semester];
+    planPresentation.set(id, {
+      ...saved, time: Date.now(), rows: [...saved.rows.filter(r => r.semester !== sem), ...refreshed],
+      ...savedSemesterMenu({semesters, selectedSemester: scope.selectedSemester || pastMenu.selectedSemester}),
+      ...(semesterPeriod ? {semesterPeriod} : {}),
+    });
+    flushHomeCache();
+  }
+  return rows;
+}
 async function openSavedTarget(item,kind,control) {
   if(submittingWork || !control.isConnected || !canCheckSavedTarget(item,kind)) return;
   const source=control.closest('.page'), account=accountVersion, owner=homeCacheOwner;
@@ -2940,34 +2985,9 @@ async function openSavedTarget(item,kind,control) {
       return;
     }
     const partial=scope?.semester?.status==='partial';
-    if(!scope || String(scope.semester?.semester)!==sem || !(partial || ['loaded','locked','empty'].includes(scope.semester.status)) ||
-       partial && (scope.index!==0 || scope.items?.length!==1 || !(kind==='course'?scope.topics:scope.reader)) ||
-       !Array.isArray(scope.items) || scope.items.some(r=>r.stale || String(r.program)!==id || String(r.semester)!==sem))
+    if(partial && !(kind==='course'?scope.topics:scope.reader))
       throw Error('Не удалось подтвердить данные этого семестра.');
-    const previous=homePlanCache.get(id) || [], meta=planMeta.get(id), complete=!partial && meta?.complete===true && !meta.stale;
-    verifiedClicks.set(id,(verifiedClicks.get(id)||0)+1);
-    // Refresh only the semester the portal actually returned. Other semesters, program
-    // completeness and the time of the last full plan refresh are not inferred from a click.
-    const priorTime=planTimes.get(id), saved=planPresentation.get(id);
-    const rows=applyProgramPlan(id,{ok:true,complete,selectedSemester:scope.selectedSemester,
-      semesters:[...(meta?.semesters || []).filter(r=>String(r.semester)!==sem),scope.semester],
-      items:[...previous.filter(r=>String(r.semester)!==sem),...scope.items],diagnostics:meta?.diagnostics},partial);
-    if(priorTime && !partial) planTimes.set(id,priorTime); else planTimes.delete(id);
-    if(saved && !partial) {
-      // Persist actual removals in a verified semester, even if other semesters were not read now.
-      // Carry numerical measurements only by the same immutable course + status, never a URL/grant.
-      const old=saved.rows.filter(r=>r.semester===sem);
-      const refreshed=scope.items.map(r=>presentationRow(r)).filter(Boolean);
-      for(const row of refreshed) {
-        const masses=old.filter(r=>r.courseId && r.courseId===row.courseId && r.status===row.status);
-        if(masses.length===1 && masses[0].progress) row.progress=masses[0].progress;
-      }
-      const pastMenu=savedSemesterMenu(saved);
-      const semesters=[...(pastMenu.semesters || []).filter(r=>r.semester!==sem),scope.semester];
-      planPresentation.set(id,{...saved,time:Date.now(),rows:[...saved.rows.filter(r=>r.semester!==sem),...refreshed],
-        ...savedSemesterMenu({semesters,selectedSemester:scope.selectedSemester || pastMenu.selectedSemester})});
-      flushHomeCache();
-    }
+    const rows=applyVerifiedSemesterScope(id,sem,scope);
     const live=Number.isInteger(scope.index) && scope.index>=0 && scope.items[scope.index];
     const verified=live && rows.find(r=>r===live || r.program===live.program && r.semester===live.semester &&
       r.title===live.title && r.url===live.url && r.teacher_url===live.teacher_url);
@@ -3847,6 +3867,10 @@ async function selectCourse(course, keepVisible = false, verifiedTopics=null, bo
   const topics = result.data.items.map(item => ({...item, url:readOnly ? '' : item.url, description:materialLabels[item.kind] || ''}));
   const reference = {course, topics};
   renderCourse(topics, id, readOnly ? false : onlyPending, async (url, title, item) => {
+    if (submittingWork) return;
+    const section = materialSection(url);
+    const job = workAddress(section, title, url);
+    const activity = isCourseActivity(item) || Boolean(job);
     const progId = String(course.program || '');
     const sem = String(course.semester || '');
     const known = homePlanCache.get(progId) || [];
@@ -3854,48 +3878,80 @@ async function selectCourse(course, keepVisible = false, verifiedTopics=null, bo
     const knownState = planMeta.get(progId)?.semesters?.find(r => String(r.semester) === sem)?.status;
     if (bookmark && !allowed) {
       if (['loaded', 'locked', 'empty'].includes(knownState)) {
-        showMessage('Учебный план не подтвердил доступ к этому заданию.');
+        const reading = startReaderEntry(section, title, '', '', null);
+        ++readerVersion;
+        showReaderShell(reading);
+        $('reader-status').textContent = 'Учебный план не подтвердил доступ к этому материалу.';
         return;
       }
-      if (isCourseActivity(item)) {
-        const api = window.pywebview?.api;
-        if (!api?.saved_plan_target || !homeCacheOwner || !progId || !sem) {
-          showMessage('Подождите подтверждения доступа к дисциплине.');
+      if (activity) {
+        if (job && (updateRequired() || updateInstalling) &&
+            !activeReadings().some(entry => activeReading(entry) && sameActivity(entry, job))) {
+          forbidNewWork();
           return;
         }
+        const reading = startReaderEntry(section, title, '', '', null);
+        const verifyVersion = ++readerVersion;
+        showReaderShell(reading);
+        const token = savedClickSequence;
         const account = accountVersion, owner = homeCacheOwner;
-        const release = holdStudyNavigation('course');
-        showMessage('Проверяю доступ к заданию…');
+        const api = window.pywebview?.api;
+        if (!api?.saved_plan_target || !owner || !progId || !sem) {
+          $('reader-status').textContent = 'Подождите подтверждения доступа к дисциплине.';
+          return;
+        }
+        $('reader-status').textContent = 'Проверяю доступ к заданию…';
+        const cid = String(course.course_id || id);
+        const verifyKey = JSON.stringify(['activity-verify', account, progId, sem, course.title, cid]);
+        const release = holdStudyNavigation('reader');
+        const current = () => account === accountVersion && owner === homeCacheOwner && token === savedClickSequence &&
+          verifyVersion === readerVersion && !$('page-reader').classList.contains('hidden') && readerHistory.at(-1) === reading;
+        const existing = pendingSavedTargets.get(verifyKey);
+        const request = existing?.request || api.saved_plan_target(owner, progId, sem, {
+          kind: 'course', title: course.title, courseId: cid,
+        }, false);
+        pendingSavedTargets.set(verifyKey, {request, token});
         try {
-          const result = await api.saved_plan_target(owner, progId, sem, {
-            kind: 'course', title: course.title, courseId: String(course.course_id || id),
-          });
+          const result = await request;
           if (account !== accountVersion || owner !== homeCacheOwner) return;
-          const scope = result?.ok ? result.data : null;
-          const verified = scope?.items?.[scope.index];
-          if (!verified || !canOpenPlanItem(verified) || courseKey(verified.url) !== courseKey(course.url)) {
-            showMessage(result?.error || 'Учебный план не подтвердил доступ к этому заданию.');
-            return;
+          if (!result?.ok) throw Error(result?.error || 'Не удалось проверить доступ к заданию.');
+          const scope = result.data;
+          const rows = applyVerifiedSemesterScope(progId, sem, scope);
+          const live = Number.isInteger(scope.index) && scope.index >= 0 && scope.items[scope.index];
+          const verified = live && rows.find(r => r === live || (r.program === live.program &&
+            String(r.semester) === String(live.semester) && r.title === live.title &&
+            r.url === live.url && r.teacher_url === live.teacher_url));
+          if (!verified || verified.title !== course.title || !relevantCourse(verified) ||
+              !canOpenPlanItem(verified) || courseKey(verified.url) !== courseKey(course.url)) {
+            throw Error('Учебный план не подтвердил доступ к этому заданию.');
           }
-          const partial = scope.semester?.status === 'partial';
-          const previous = homePlanCache.get(progId) || [], meta = planMeta.get(progId);
-          const complete = !partial && meta?.complete === true && !meta.stale;
-          applyProgramPlan(progId, {
-            ok: true, complete, selectedSemester: scope.selectedSemester,
-            semesters: [...(meta?.semesters || []).filter(r => String(r.semester) !== sem), scope.semester],
-            items: [...previous.filter(r => String(r.semester) !== sem), ...scope.items],
-            diagnostics: meta?.diagnostics,
-          }, partial);
-          $('message').classList.add('hidden');
+          if (displayedCourse === course) displayedCourse = verified;
+          if (!current()) return;
+          if (parkedQuiz && section === 'material') {
+            const parkedJob = workAddress(parkedQuiz.reading.section, parkedQuiz.reading.title, parkedQuiz.reading.originalUrl || parkedQuiz.reading.url);
+            if (parkedJob?.quiz && job?.quiz && sameActivity(parkedJob, job)) {
+              readerHistory.pop(); release(); restoreQuiz(); return;
+            }
+          }
+          const stored = [...pausedDrafts].find(([entry]) => entry.section === section && [entry.url, entry.originalUrl].includes(url));
+          if (stored) {
+            readerHistory.pop(); release(); paintReaderSnapshot(stored[1]); return;
+          }
+          reading.url = reading.originalUrl = url;
+          reading.reference = reference;
+          release();
+          renderReader();
+          return;
         } catch (error) {
-          if (account === accountVersion) showMessage(error?.message || 'Не удалось проверить доступ к заданию.');
+          if (current()) $('reader-status').textContent = error?.message || 'Не удалось проверить доступ к заданию.';
           return;
         } finally {
+          if (pendingSavedTargets.get(verifyKey)?.request === request) pendingSavedTargets.delete(verifyKey);
           release();
         }
       }
     }
-    openMaterial(url, title, isCourseActivity(item) ? reference : null);
+    openMaterial(url, title, activity ? reference : null);
   }, keepVisible);
   if (readOnly) {
     $('assignment-list').querySelector('.course-filter')?.remove();

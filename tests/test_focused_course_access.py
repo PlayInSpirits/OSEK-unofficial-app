@@ -198,6 +198,48 @@ class FocusedCourseAccessTests(unittest.TestCase):
             row.pop('courseUrl');row['status']='completed'
             self.assertFalse(self.b.open_saved_link('synthetic',self.p,'3',descriptor)['ok']);self.assertFalse(self.seen)
 
+    def test_saved_plan_target_verify_only_skips_course_fetch(self):
+        request = {"kind": "course", "title": "Трудовое право", "courseId": "2405"}
+        r = self.b.saved_plan_target("synthetic", self.p, "3", request, False)
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["data"]["index"], 0)
+        self.assertNotIn("topics", r["data"])
+        self.assertIn("semesterPeriod", r["data"])
+        self.assertEqual(self.seen, ["/", self.base])
+        self.assertIn(self.p, self.b.student_sections._curriculum)
+        self.assertEqual(self.b.student_sections._curriculum[self.p][0], float("-inf"))
+        self.assertTrue(any(row.get("course_id") == "2405" and row.get("accessible") is True
+                            for row in self.b.student_sections._curriculum[self.p][1]))
+
+        self.seen.clear()
+        self.pages[self.base] = self.sem_page("3", card("Трудовое право", "В процессе изучения"), ("122",))
+        revoked = self.b.saved_plan_target("synthetic", self.p, "3", request, False)
+        self.assertTrue(revoked["ok"])
+        self.assertEqual(revoked["data"]["index"], -1)
+        self.assertNotIn("topics", revoked["data"])
+        self.assertNotIn(self.course, self.seen)
+
+        self.seen.clear()
+        self.pages[self.base] = self.sem_page("3", self.visible, ("122",))
+        self.pages[self.route("5")] = self.sem_page("5", "<p>Доступ закрыт</p>")
+        locked = self.b.saved_plan_target("synthetic", self.p, "5", request, False)
+        self.assertTrue(locked["ok"])
+        self.assertEqual(locked["data"]["semester"]["status"], "locked")
+        self.assertEqual(locked["data"]["index"], -1)
+        self.assertNotIn("topics", locked["data"])
+        self.assertNotIn(self.course, self.seen)
+
+        self.seen.clear()
+        self.pages[self.base] = self.sem_page("3", self.visible, ("122", "123"))
+        self.pages[self.route("3", "123")] = SDOError("Нет интервала")
+        partial = self.b.saved_plan_target("synthetic", self.p, "3", request, False)
+        self.assertTrue(partial["ok"])
+        self.assertEqual(partial["data"]["semester"]["status"], "partial")
+        self.assertEqual(partial["data"]["index"], 0)
+        self.assertEqual(len(partial["data"]["items"]), 1)
+        self.assertNotIn("topics", partial["data"])
+        self.assertNotIn(self.course, self.seen)
+
     def test_bookmarked_teacher_no_plan_or_arbitrary_recipient(self):
         profile=SITE+'/user/profile.php?id=497'
         row={'title':'Трудовое право','semester':'3','courseId':'2405','status':'active',

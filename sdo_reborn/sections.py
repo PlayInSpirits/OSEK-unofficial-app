@@ -397,7 +397,7 @@ class StudentSections:
         self._curriculum[program] = (time.monotonic(), items)
         return items
 
-    def saved_target(self, owner, program, semester, descriptor):
+    def saved_target(self, owner, program, semester, descriptor, include_content=True):
         """A last-seen row selects a fresh official plan lookup; it never grants a URL."""
         from .curriculum import CurriculumRows, confirmed_row_key, teacher_profile_id
         error="Не удалось проверить сохранённую ссылку."
@@ -462,14 +462,16 @@ class StudentSections:
             merged.period_contexts[semester]=fresh.period_contexts[semester]
         merged.semester_period = getattr(fresh, "semester_period", None) or getattr(previous, "semester_period", None)
         self._curriculum[program]=(prior[0] if prior and not partial else float("-inf"),merged)
-        out={"items":rows,"semester":state,"selectedSemester":getattr(fresh,"selected",""),"index":-1}
+        out={"items":rows,"semester":state,"selectedSemester":getattr(fresh,"selected",""),
+             "semesterPeriod":getattr(fresh,"semester_period",None),"index":-1}
         if state["status"] not in ("loaded","partial") or not match:return out
         index,row=match
-        if kind=="course":
-            # Reuse the grant inside THIS locked foreground operation, never from disk or another request.
-            out["topics"]=self._read_granted_course(row,True)
-        else:
-            out["reader"]=self.read("teacher","",row["teacher_url"])
+        if include_content:
+            if kind=="course":
+                # Reuse the grant inside THIS locked foreground operation, never from disk or another request.
+                out["topics"]=self._read_granted_course(row,True)
+            else:
+                out["reader"]=self.read("teacher","",row["teacher_url"])
         out["index"]=index
         return out
 
