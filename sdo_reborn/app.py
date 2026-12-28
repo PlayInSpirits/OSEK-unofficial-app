@@ -123,7 +123,7 @@ def _protect_inflight(method):
 
 class Bridge:
     PUBLIC_METHODS = (
-        "quiz_pages", "quiz_jump_page", "study_ai", "study_pdf_topics", "study_assignment_doc", "lesson_pdf_page", "study_summary_page", "save_study_summary_pdf",
+        "quiz_pages", "quiz_jump_page", "study_ai", "study_pdf_topics", "study_assignment_doc", "cancel_assignment_draft", "lesson_pdf_page", "study_summary_page", "save_study_summary_pdf",
         "study_ai_settings", "save_study_ai_settings", "manage_study_ai_keys",
         "bootstrap", "resume", "login", "refresh", "dashboard_panel", "load_home_cache", "save_home_cache", "topics", "course_filter", "curriculum", "saved_plan_target", "open_saved_link", "start_program", "sign_student_card",
         "programs", "student_section", "course_image", "pdf_page", "log_event",
@@ -755,6 +755,10 @@ class Bridge:
 
         return self._section_operation("lesson_pdf", page, priority=NAVIGATION)
 
+    def cancel_assignment_draft(self):
+        self._draft_gen = getattr(self, "_draft_gen", 0) + 1
+        return {"ok": True}
+
     # Черновик Word: загрузка PDF, запрос Gemini и проверка данных перед записью.
     @_protect_inflight
     def study_assignment_doc(self, course, number, title, source_title, url, instructions, profile=None, output="docx"):
@@ -763,6 +767,7 @@ class Bridge:
         from .study_ai import AIError
 
         username = self.client.username
+        draft_gen = getattr(self, "_draft_gen", 0)
         try:
             if output not in ("pdf", "docx"):
                 raise AIError("Неизвестный формат черновика.")
@@ -802,6 +807,8 @@ class Bridge:
                        "assignment": instructions}
             if essay:
                 context = {"topic": title, "assignment": instructions}
+            if getattr(self, "_draft_gen", 0) != draft_gen:
+                return {"ok": True, "saved": False, "cancelled": True}
             try:
                 tasks = self._study_ai.assignment(config["key"], context, materials)
             except TimeoutError:
@@ -810,6 +817,8 @@ class Bridge:
                 if "Timeout" in type(error).__name__:
                     raise AIError("Gemini не успел ответить. Попробуйте ещё раз.")
                 raise AIError("Не удалось связаться с Gemini. Проверьте интернет и попробуйте ещё раз.")
+            if getattr(self, "_draft_gen", 0) != draft_gen:
+                return {"ok": True, "saved": False, "cancelled": True}
             numbered = set(re.findall(r"(?im)(?:^|\n)\s*задание\s*№?\s*(\d+)\s*[.):—-]", instructions))
             wants_tables = requires_tables(instructions)
             valid_tasks = isinstance(tasks, list) and 1 <= len(tasks) <= 30 and (
@@ -847,52 +856,39 @@ class Bridge:
                     for item in raw_laws:
                         if isinstance(item, str) and item.strip():
                             laws.append(item.strip())
-                            break
             draft = document(course, number, title, student["name"], student["group"], student["specialty"],
                              tasks, source_title, laws=laws, instructions=instructions)
             suggestion = filename(course, number, **student, assignment=title if essay else "", instructions=instructions)
             if self.client.username != username:
                 raise AIError("Учётная запись изменилась.")
-            selected = self.window.create_file_dialog(webview.FileDialog.SAVE, save_filename=str(Path(suggestion).with_suffix("." + output)),
-                                                       file_types=("PDF (*.pdf)" if output == "pdf" else "Word (*.docx)",))
+            if getattr(self, "_draft_gen", 0) != draft_gen:
+                return {"ok": True, "saved": False, "cancelled": True}
+            # Even when an assignment asks for PDF, save only an editable Word draft.
+            needs_pdf = output == "pdf"
+            selected = self.window.create_file_dialog(webview.FileDialog.SAVE, save_filename=str(Path(suggestion).with_suffix(".docx")),
+                                                       file_types=("Word (*.docx)",))
             if not selected:
                 return {"ok": True, "saved": False}
             path = Path(selected if isinstance(selected, str) else selected[0])
-            if path.suffix.lower() != "." + output:
-                path = path.with_suffix("." + output)
+            if path.suffix.lower() != ".docx":
+                path = path.with_suffix(".docx")
             if self.client.username != username:
                 raise AIError("Учётная запись изменилась.")
-            # Never overwrite the editable copy associated with an earlier export.
             original = path
             for index in range(1, 1000):
                 if index > 1:
                     path = original.with_name(f"{original.stem} ({index}){original.suffix}")
-                if output == "pdf" and path.exists():
-                    continue
-                word = path.with_suffix(".docx")
+                word = path
                 try:
-                    with word.open("xb" if output == "pdf" else "wb") as stream:
+                    with word.open("xb" if needs_pdf else "wb") as stream:
                         stream.write(draft)
                     break
                 except FileExistsError:
                     continue
             else:
                 raise AIError("Выберите другое имя для черновика.")
-            pages, times = None, True
-            if output == "pdf":
-                from .platforms.assignment_pdf import convert
-                try:
-                    converted, pages, times = convert(draft)
-                    with path.open("xb") as stream:
-                        stream.write(converted)
-                except Exception:
-                    logger.exception("assignment_pdf_failed")
-                    return {"ok": False, "error": f"Word сохранён рядом с выбранным файлом ({word.name}). "
-                            "Не удалось создать PDF. Откройте Word и экспортируйте его в PDF."}
-            else:
-                path = word
-            result = {"ok": True, "saved": True, "pages": pages, "times": times,
-                      "wordName": word.name, "filename": path.name}
+            result = {"ok": True, "saved": True, "pages": None, "times": True,
+                      "wordName": word.name, "filename": word.name, "requiresPdf": needs_pdf}
             try:
                 if os.name == "nt":
                     os.startfile(path)

@@ -24,10 +24,11 @@ PROMPT = (
     "Не добавляй титульный блок, декоративные символы или выдуманные ссылки, нормы закона и источники. "
     "Если не хватает сведений, укажи это в ответе. Верни JSON-массив: один объект на задание, "
     "heading — краткое название, paragraphs — массив абзацев. Не включай номер в heading. Каждый элемент paragraphs — целый абзац без ручных переносов строк. "
-    "Дополнительно, если это уместно (не обязательно), для каждого задания можешь вернуть необязательное поле laws (массив строк, строго не более 1 пункта на это задание) — "
-    "только один реальный русскоязычный/российский источник, на который опирался ответ на это задание (действующий закон, официальный портал или авторитетный российский сайт/справочник): "
+    "Дополнительно для всей работы обязательно верни в поле laws (массив строк) суммарно минимум 2 реальных и актуальных русскоязычных/российских источника "
+    "(действующих на сегодняшний день, не отменённых и не устаревших; можно распределить по заданиям — например, 1–2 источника на задание или 2 в первом, если задание одно), на которые опирается ответ "
+    "(действующий закон, официальный портал, актуальный учебник или авторитетный российский сайт/справочник): "
     "укажи точное название и ресурс (например, pravo.gov.ru, КонсультантПлюс, КиберЛенинка, БРЭ и т.п.), без выдуманных ссылок и реквизитов. "
-    "Иностранные сайты не указывай. Если дополнительного источника для задания нет — не добавляй laws."
+    "Иностранные сайты не указывай."
 )
 
 def needs_tables(instructions):
@@ -130,15 +131,17 @@ def _table_xml(table):
 def document(course, number, title, name, group, specialty, tasks, source_title, laws=(), instructions=""):
     kind = "Самостоятельная работа" if number else "Аттестация"
     label = f"Тема {number}. {title}" if number else title
-    # Reserve room for wrapped lines without inserting blank paragraphs.
+    # Separate title blocks with blank paragraphs instead of a huge paragraph gap.
     extra = sum(max(0, (len(value) - 1) // width) for value, width in (
         (course, 45), (label, 50), (name, 29), (group, 28), (specialty, 23)))
-    gap = max(360, 10200 - extra * 440)
+    blank_lines = max(1, 24 - extra)
     body = [
-        paragraph("Открытый социально-экономический колледж (ОСЭК)", "center", True, line=276, spacing='w:after="240"'),
+        paragraph("Открытый социально-экономический колледж (ОСЭК)", "center", True, line=276),
+        paragraph("", "center", line=276),
         paragraph(kind + (" по дисциплине" if course else ""), "center", True),
         paragraph(f'“{course}”', "center", True) if course else "",
-        paragraph(label, "center", spacing=f'w:after="{gap}"'),
+        paragraph(label, "center"),
+        *(paragraph("", line=276) for _ in range(blank_lines)),
         paragraph(f"Студент: {name}", left=4110, line=312, spacing='w:after="60"', keep=True),
         paragraph(f"Группа: {group}", left=4110, line=312, spacing='w:after="60"', keep=True),
         paragraph(f"Специальность: {specialty}", left=4110, line=312),
@@ -167,7 +170,7 @@ def document(course, number, title, name, group, specialty, tasks, source_title,
         if source_title and source_title != title and re.match(r"^тем[аы]\s+\d", source_title, re.IGNORECASE):
             sources.append(f'Учебные материалы колледжа ОСЭК{discipline}: {source_title.lower()}.')
     seen_laws = set()
-    max_laws = max(1, len(tasks))
+    max_laws = max(2, len(tasks))
     law_count = 0
     for law in laws or ():
         if law_count >= max_laws or not isinstance(law, str):

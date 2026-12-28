@@ -123,6 +123,15 @@ function scheduleHomeCache() {
   clearTimeout(cacheTimer); cacheTimer=setTimeout(flushHomeCache,250);
 }
 window.addEventListener('pagehide',flushHomeCache);
+// Prevent WebKitGTK / WebView2 from replacing the app with a dropped local file (PDF, image, HTML).
+function blockFileNavigation(event) {
+  const types = Array.from(event.dataTransfer?.types || []);
+  if (!types.includes('Files') || event.defaultPrevented) return;
+  event.preventDefault();
+  if (event.type === 'dragover' && event.dataTransfer) event.dataTransfer.dropEffect = 'none';
+}
+window.addEventListener('dragover', blockFileNavigation);
+window.addEventListener('drop', blockFileNavigation);
 
 // Display-only snapshots are never inserted into these live permission/semester maps.
 const homePlanCache = new Map(), planMeta = new Map(), planPresentation = new Map();
@@ -1485,7 +1494,7 @@ function assignmentTopicNumber(title, material = false) {
 }
 
 function assignmentDraftButton(reading, status, essayForm, output, rules) {
-  const format = output === 'pdf' ? 'PDF' : 'Word';
+  const format = 'Word';
   const number = assignmentTopicNumber(reading.title);
   const button = element('button', 'ghost', 'Создать черновик ' + format + ' с ИИ');
   button.type = 'button';
@@ -1526,9 +1535,25 @@ function assignmentDraftButton(reading, status, essayForm, output, rules) {
     button.title = !button.disabled ? '' : !instructions ? 'СДО не передала условие работы. Откройте страницу задания.'
       : pick ? 'Выберите материал этой работы из списка дисциплины.' : 'В дисциплине не найдена доступная пронумерованная учебная тема.';
   }
+  function attachActiveDraft() {
+    if (!activeDraft || activeDraft.readingUrl !== reading.url || activeDraft.account !== accountVersion) return;
+    button.disabled = true;
+    activeDraft.button = button;
+    activeDraft.statusEl = status;
+    if (activeDraft.lastStatus) status.textContent = activeDraft.lastStatus;
+    if (activeDraft.cancelBtn && !activeDraft.cancelBtn.isConnected) {
+      queueMicrotask(() => {
+        if (activeDraft && activeDraft.button === button && button.isConnected && !activeDraft.cancelBtn.isConnected) {
+          button.after(activeDraft.cancelBtn);
+        }
+      });
+    }
+  }
   refreshDraftState();
-  button.refreshDraft = refreshDraftState;
+  attachActiveDraft();
+  button.refreshDraft = () => { refreshDraftState(); attachActiveDraft(); };
   button.onclick = async () => {
+    if (activeDraft && activeDraft.readingUrl === reading.url && activeDraft.account === accountVersion) return;
     if (!activeReading(reading) && forbidNewWork()) return;
     collectOptions();
     const instructions = reading.assignmentInstructions || '';
@@ -1545,48 +1570,82 @@ function assignmentDraftButton(reading, status, essayForm, output, rules) {
       ? [courseTitle, '', title, essayTopics, '',
          essayForm.querySelector('.activity-question-text')?.innerText.trim() || '']
       : [courseTitle, assignmentTopicNumber(source.title, true), topic, source.title, source.url, instructions];
+    const draftId = ++draftRequestVersion;
+    // Keep draft alive across tab navigation; only explicit cancel, submit, or account change stops it.
+    const isCurrentDraft = () => draftId === draftRequestVersion && account === accountVersion;
     button.disabled = true;
     activityRequests += 1;
-    status.textContent = essayForm ? 'Готовлю черновик по условию задания…' : 'Открываю материал темы и готовлю черновик…';
+    const cancelBtn = element('button', 'ghost', 'Отменить');
+    cancelBtn.type = 'button';
+    const current = {id: draftId, readingUrl: reading.url, account, button, statusEl: status, cancelBtn, lastStatus: ''};
+    activeDraft = current;
+    const setDraftStatus = message => {
+      if (!isCurrentDraft()) return;
+      current.lastStatus = message;
+      if (current.statusEl?.isConnected) current.statusEl.textContent = message;
+    };
+    cancelBtn.onclick = () => {
+      const targetStatus = current.statusEl;
+      cancelPendingDraft();
+      if (targetStatus?.isConnected) targetStatus.textContent = 'Создание черновика отменено.';
+    };
+    button.after(cancelBtn);
+    setDraftStatus(essayForm ? 'Готовлю черновик по условию задания…' : 'Открываю материал темы и готовлю черновик…');
     try {
       const api = window.pywebview.api;
-      await requireGeminiKey(message => { status.textContent = message; });
-      if (account !== accountVersion || !button.isConnected) return;
+      await requireGeminiKey(setDraftStatus);
+      if (!isCurrentDraft()) return;
       const generate = (student = null) => withElapsedTime(
-        message => { status.textContent = message; }, 'Gemini готовит черновик ' + format,
+        setDraftStatus, 'Gemini готовит черновик ' + format,
         () => api.study_assignment_doc(...args, student, output));
       let result = await generate();
-      if (result.profile && account === accountVersion && button.isConnected) {
-        status.textContent = 'Уточните данные для титульного листа.';
+      if (!isCurrentDraft() || result.cancelled) return;
+      if (result.profile) {
+        setDraftStatus('Уточните данные для титульного листа.');
         const student = await requestAssignmentProfile(result.profile);
-        if (!student || account !== accountVersion || !button.isConnected) { status.textContent = ''; return; }
+        if (!student || !isCurrentDraft()) { setDraftStatus(''); return; }
         result = await generate(student);
+        if (!isCurrentDraft() || result.cancelled) return;
       }
       if (!result.ok) throw Error(result.error);
-      if (result.saved && account === accountVersion) playInterfaceSound('ready');
-      status.textContent = !result.saved ? 'Сохранение отменено.' : result.opened
-        ? 'Черновик ' + format + ' сохранён и передан на открытие.' : 'Черновик ' + format + ' сохранён. Откройте файл вручную.';
-      if (result.saved && result.wordName && output === 'pdf') {
-        status.textContent += ' Рядом сохранён редактируемый Word: ' + result.wordName + '. После правок экспортируйте его в PDF заново.';
-        if (result.times === false) status.textContent += ' Times New Roman недоступен. В PDF использован Liberation Serif.';
+      if (result.saved) playInterfaceSound('ready');
+      let message = !result.saved ? 'Сохранение отменено.' : result.opened
+        ? 'Черновик Word сохранён и передан на открытие.' : 'Черновик Word сохранён. Откройте файл вручную.';
+      if (result.saved && (result.requiresPdf || output === 'pdf')) {
+        message += ' Для этого задания нужен PDF: отредактируйте черновик в Word, затем сохраните в PDF и прикрепите вручную.';
       }
       const limit = rules?.match(/pdf[^.\n]{0,100}?не более\s+(\d+)\s+страниц/i);
       if (result.pages && limit && result.pages > Number(limit[1])) {
-        status.textContent += ' В PDF ' + result.pages + ' стр. Лимит СДО — ' + limit[1] + '. ' +
+        message += ' В PDF ' + result.pages + ' стр. Лимит СДО — ' + limit[1] + '. ' +
           (/\.zip/i.test(rules) ? 'Упакуйте PDF в ZIP.' : 'Сократите документ перед отправкой.');
       }
+      setDraftStatus(message);
     } catch (error) {
-      if (account === accountVersion) playInterfaceSound('error');
-      status.textContent = error.message;
+      if (!isCurrentDraft()) return;
+      playInterfaceSound('error');
+      setDraftStatus(error.message);
     } finally {
       activityRequests -= 1;notifyStudyLane();
-      button.disabled = false;
+      cancelBtn.remove();
+      if (current.button) current.button.disabled = false;
+      if (activeDraft === current) activeDraft = null;
     }
   };
   return button;
 }
 
 let activityRequests = 0;
+let activeDraft = null;
+let draftRequestVersion = 0;
+function cancelPendingDraft() {
+  draftRequestVersion += 1;
+  if (activeDraft) {
+    activeDraft.cancelBtn?.remove();
+    if (activeDraft.button) activeDraft.button.disabled = false;
+    activeDraft = null;
+  }
+  window.pywebview?.api?.cancel_assignment_draft?.().catch?.(() => {});
+}
 
 let pendingQuizFocus = null;
 let quizTimerInterval = null;
@@ -1845,14 +1904,32 @@ function quizChoice(widget) {
     && !/отметить вопрос|снять отметку|flag question/i.test(widget.label);
 }
 
+function quizSelect(widget) {
+  return widget.kind === 'select' && !isClearChoice(widget) && !/:flagged$/i.test(widget.name)
+    && (widget.options || []).filter(o => o.label?.trim()).length >= 2;
+}
+
 function targetText(node) {
   return typeof node === 'string' ? node : (node?.children || []).map(targetText).join('');
 }
 
-function otherQuizQuestion(group, id) {
+function otherQuizQuestions(group, startId) {
+  const text = targetText(group.content).trim();
   const options = group.widgets.filter(quizChoice);
-  return {id, question: targetText(group.content).trim(), multiple: options.every(o => o.kind === 'checkbox'),
-    options: options.map((o, index) => ({id:index, text:(o.caption?.length ? o.caption.map(targetText).join('') : o.label).trim()}))};
+  if (options.length >= 2) {
+    return [{id: startId, question: text, multiple: options.every(o => o.kind === 'checkbox'),
+      options: options.map((o, index) => ({id: index, text: (o.caption?.length ? o.caption.map(targetText).join('') : o.label).trim()}))}];
+  }
+  const selects = group.widgets.filter(quizSelect);
+  if (selects.length) {
+    return selects.map((widget, index) => ({
+      id: startId + index,
+      question: text + '\n\n[Выпадающий список: ' + (widget.label || ('Пропуск ' + (index + 1))) + ']',
+      multiple: false,
+      options: widget.options.filter(o => o.label?.trim()).map((o, optId) => ({id: optId, text: o.label.trim()})),
+    }));
+  }
+  return [];
 }
 
 function renderActivityForm(data, reading) {
@@ -1916,16 +1993,16 @@ function renderActivityForm(data, reading) {
       form.classList.add('assignment-answer');
       const draft = assignmentDraftButton(reading, status, essay ? form : null, output, data.uploadRules);
       draft.textContent = 'Создать черновик';
-      const draftCaption = element('small', '', draft.disabled ? draft.title : output === 'pdf' ? 'Сохраню PDF для сдачи и Word для правок в одной папке. Прикрепите PDF вручную.' : essay ? 'Gemini подготовит файл по условию задания. Проверьте его и прикрепите вручную.' :
+      const draftCaption = element('small', '', draft.disabled ? draft.title : output === 'pdf' ? 'Для этого задания нужен PDF. Создам черновик Word (.docx): отредактируйте его, сохраните в PDF и прикрепите вручную.' : essay ? 'Gemini подготовит файл по условию задания. Проверьте его и прикрепите вручную.' :
         'Gemini получит условие и учебный материал: текст, Word (.docx) или PDF. Проверьте черновик и прикрепите его вручную.');
-      const draftRow = row('answer-draft', '✧', element('strong', '', output === 'pdf' ? 'Черновик PDF с ИИ' : 'Черновик Word с ИИ'),
+      const draftRow = row('answer-draft', '✧', element('strong', '', 'Черновик Word с ИИ'),
         draftCaption, draft);
       const draftDetails = draftRow.querySelector('.answer-details');
       if (draft.materialPicker) draftDetails.append(draft.materialPicker);
       reading._refreshDraftControls = () => {
         draft.refreshDraft?.();
         if (draft.materialPicker && !draft.materialPicker.isConnected) draftDetails.append(draft.materialPicker);
-        draftCaption.textContent = draft.disabled ? draft.title : output === 'pdf' ? 'Сохраню PDF для сдачи и Word для правок в одной папке. Прикрепите PDF вручную.' : essay ? 'Gemini подготовит файл по условию задания. Проверьте его и прикрепите вручную.' :
+        draftCaption.textContent = draft.disabled ? draft.title : output === 'pdf' ? 'Для этого задания нужен PDF. Создам черновик Word (.docx): отредактируйте его, сохраните в PDF и прикрепите вручную.' : essay ? 'Gemini подготовит файл по условию задания. Проверьте его и прикрепите вручную.' :
           'Gemini получит условие и учебный материал: текст, Word (.docx) или PDF. Проверьте черновик и прикрепите его вручную.';
       };
       actions.append(element('small', '', essay ? 'Проверьте вложение перед завершением попытки' : !hasTextWidgets ? 'В СДО уйдёт только прикреплённый файл' : 'Проверьте ответ перед сохранением в СДО'));
@@ -2033,17 +2110,30 @@ function renderActivityForm(data, reading) {
       } else target.append(renderSourceNode(group.content));
     }
     const choices = [];
+    const selects = [];
     for (const widget of group.widgets) {
       const control = makeActivityWidget(widget);
       if (essay && control.classList.contains("activity-flag")) continue;
       target.append(control);
       if (group.question && quizChoice(widget)) {
         choices.push({control, kind: widget.kind, text: control.querySelector('.activity-answer-caption')?.textContent.trim()});
+      } else if (group.question && quizSelect(widget)) {
+        const opts = widget.options.filter(o => o.label?.trim()).map(o => ({text: o.label.trim(), value: o.value}));
+        selects.push({control, label: widget.label || ('Пропуск ' + (selects.length + 1)), options: opts});
       }
     }
     const questionText = target.querySelector('.activity-question-text');
-    if (group.question && questionText?.textContent.trim() && choices.length > 1 && choices.every(choice => choice.text)) {
-      quizQuestions.push({question: questionText.textContent.trim(), choices});
+    const baseText = questionText?.textContent.trim() || '';
+    if (group.question && baseText && choices.length > 1 && choices.every(choice => choice.text)) {
+      quizQuestions.push({question: baseText, choices});
+    } else if (group.question && baseText && selects.length) {
+      for (const sel of selects) {
+        quizQuestions.push({
+          question: baseText + '\n\n[Выпадающий список: ' + sel.label + ']',
+          selectControl: sel.control,
+          choices: sel.options.map(o => ({control: sel.control, kind: 'select-option', text: o.text})),
+        });
+      }
     }
     if (group.question) controls.append(target);
   }
@@ -2073,9 +2163,10 @@ function renderActivityForm(data, reading) {
       });
       const pages = await api.quiz_pages(data.token);
       if (!pages.ok) return pages;
-      for (const group of pages.data) all.push(otherQuizQuestion(group, all.length));
-      if (questions.length !== data.groups.filter(g => g.question).length ||
-          all.some(q => !q.question || q.options.length < 2 || q.options.some(o => !o.text))) {
+      for (const group of pages.data) {
+        for (const item of otherQuizQuestions(group, all.length)) all.push(item);
+      }
+      if (!questions.length || all.some(q => !q.question || q.options.length < 2 || q.options.some(o => !o.text))) {
         throw Error('Не все вопросы имеют текст и варианты. Неполный тест не отправлен.');
       }
       if (submittingWork || (!form.isConnected && !parkedQuiz?.body.includes(form))) throw Error('Попытка изменилась.');
@@ -2085,8 +2176,18 @@ function renderActivityForm(data, reading) {
     };
     const applyAnswers = answers => {
       for (const {questionId, optionIds} of answers) {
-        if (!quizQuestions[questionId]) continue;
-        quizQuestions[questionId].choices.forEach(({control}, id) => {
+        const entry = quizQuestions[questionId];
+        if (!entry) continue;
+        if (entry.selectControl) {
+          const suggestedTexts = optionIds.map(id => entry.choices[id]?.text).filter(Boolean);
+          entry.selectControl.classList.toggle('study-ai-suggested', suggestedTexts.length > 0);
+          entry.selectControl.querySelector('.quiz-ai-label')?.remove();
+          if (suggestedTexts.length) {
+            entry.selectControl.append(element('small', 'quiz-ai-label', 'Подсказка ИИ: ' + suggestedTexts.join(', ')));
+          }
+          continue;
+        }
+        entry.choices.forEach(({control}, id) => {
           const suggested = optionIds.includes(id);
           control.classList.toggle('study-ai-suggested', suggested);
           control.querySelector('.quiz-ai-label')?.remove();
@@ -2178,6 +2279,7 @@ function renderActivityForm(data, reading) {
     const version = readerVersion;
     const isQuiz = quizSession === reading || new URL(reading.url).pathname.startsWith('/mod/quiz/');
     submittingWork=true;if(isQuiz) syncQuestionAIButtons();
+    cancelPendingDraft();
     activityRequests += 1; reading.pendingTransfer=true;
     controls.disabled = true;
     status.textContent = files.length ? 'Загружаю файл и сохраняю ответ…' : 'Отправляю данные в СДО…';
@@ -4054,6 +4156,7 @@ async function signedIn(result) {
   $('home-semester').replaceChildren(); $('home-semester-badge').classList.add('hidden');
   const cache = await window.pywebview.api.load_home_cache?.(result.username).catch(() => ({})) || {};
   if (account !== accountVersion) return;
+  cancelPendingDraft();
   courseGrades.clear();
   homeCacheOwner = result.username;
   $('nav-program').replaceChildren();
@@ -4731,15 +4834,17 @@ $('reader-back').addEventListener('click', () => {
     const saved=pausedDrafts.get(readerHistory.at(-1));
     if (saved) paintReaderSnapshot(saved); else renderReader();
   } else {
-    showPage(reading.returnPage);
-    if (reading.returnPage === 'course' && displayedCourse) {
+    const backPage = !reading?.returnPage || reading.returnPage === 'reader'
+      ? (displayedCourse ? 'course' : 'home') : reading.returnPage;
+    showPage(backPage);
+    if (backPage === 'course' && displayedCourse) {
       selectCourse(displayedCourse, true);
     }
-    if (reading.returnPage === 'resources') {
+    if (backPage === 'resources') {
       document.querySelector(`[data-section="${activeResource}"]`)?.classList.add('active');
       syncNavRoutes();
     }
-    document.querySelector('main.content').scrollTop = reading.returnScroll;
+    document.querySelector('main.content').scrollTop = reading?.returnScroll || 0;
   }
 });
 $('login-form').addEventListener('submit', async event => {
@@ -5377,7 +5482,8 @@ const externalDocumentServices = [
 
 const documentGroups = {
   general: {
-    indexes: [['plumb', 'Plumb Search', 'Публичный индекс сайтов · совпадения в поисковых выдержках.'],
+    indexes: [['plumb', 'Plumb Search', 'Публичный индекс сайтов · точные и похожие совпадения.'],
+      ['cyberleninka', 'КиберЛенинка', 'Русские научные статьи · поиск по названиям и аннотациям.'],
       ['wiki', 'Википедия', 'Русская или английская Википедия · текст найденных страниц.']],
     services: [...externalDocumentServices, ['Text.ru', 'Бесплатная проверка текста с лимитами.', 'https://text.ru/antiplagiat'],
       ['Advego Plagiatus', 'Бесплатная онлайн-проверка текста; есть отдельная программа.', 'https://advego.com/antiplagiat/'],
@@ -5386,9 +5492,12 @@ const documentGroups = {
       ['DupliChecker', 'Есть бесплатная проверка текста или файла с лимитом.', 'https://www.duplichecker.com/']],
   },
   academic: {
-    indexes: [['doaj', 'DOAJ', 'Открытые научные журналы · совпадения в аннотациях.'],
+    indexes: [['cyberleninka', 'КиберЛенинка', 'Русские научные статьи · поиск по названиям и аннотациям.'],
+      ['openalex', 'OpenAlex', 'Открытая база научных публикаций · русские и зарубежные статьи.'],
+      ['doaj', 'DOAJ', 'Открытые научные журналы · совпадения в аннотациях.'],
       ['wiki', 'Википедия', 'Справочные материалы · текст найденных страниц.']],
     services: [...externalDocumentServices, ['Антиплагиат.ру', 'Тариф «Бесплатный»: открытый интернет и краткий отчёт. Требуется аккаунт.', 'https://antiplagiat.ru/'],
+      ['АП ВУЗ', 'Проверка уникальности и признаков ИИ с подробным отчётом. Документ загружается на сайте вручную.', 'https://ap-vuz.ru/'],
       ['Quetext', 'Бесплатный тариф для коротких текстов. Подходит для проверки фрагмента работы.', 'https://www.quetext.com/'],
       ['Руконтекст', 'Проверка через учебное заведение по билету преподавателя. Самостоятельная проверка платная.', 'https://text.rucont.ru/']],
   },
@@ -5414,6 +5523,31 @@ function renderDocumentResults(results = [], running = false) {
   const list = $('document-checkers');
   const {indexes, services} = documentGroups[selectedDocumentGroup()];
   list.replaceChildren();
+  const checkedMax = Math.max(0, ...results.map(row => row.checked || 0));
+  if (checkedMax > 0) {
+    const matchedPhrases = new Set();
+    let exactCount = 0;
+    let similarCount = 0;
+    for (const row of results) {
+      for (const match of row.matches || []) {
+        const key = `${match.page || ''}|${match.text}`;
+        if (!matchedPhrases.has(key)) {
+          matchedPhrases.add(key);
+          if (match.kind === 'similar') similarCount++;
+          else exactCount++;
+        }
+      }
+    }
+    const originality = Math.max(0, Math.round(100 * (checkedMax - matchedPhrases.size) / checkedMax));
+    const summaryPanel = element('div', 'panel document-checker');
+    summaryPanel.append(
+      element('strong', '', `Оценка по открытым источникам: ${originality}% оригинальности`),
+      element('p', 'muted document-note', matchedPhrases.size
+        ? `Найдены совпадения в ${matchedPhrases.size} из ${checkedMax} проверенных фраз (точных: ${exactCount}, похожих: ${similarCount}).`
+        : `В ${checkedMax} проверенных фразах совпадений не найдено.`)
+    );
+    list.append(summaryPanel);
+  }
   for (const [id, name, help] of indexes) {
     const item = element('details', 'panel document-checker');
     const result = results.find(row => row.id === id);
@@ -5434,7 +5568,8 @@ function renderDocumentResults(results = [], running = false) {
     if (result?.error && result.checked) item.append(element('p', 'muted document-note', result.error + '. Показаны частичные результаты.'));
     for (const match of result?.matches || []) {
       const row = element('div', 'document-match');
-      row.append(element('blockquote', '', (match.page ? `Стр. ${match.page} · ` : '') + match.text));
+      const kindLabel = match.kind === 'similar' ? ` · Похожее (${match.score}%)` : ' · Точное';
+      row.append(element('blockquote', '', (match.page ? `Стр. ${match.page} · ` : '') + match.text + kindLabel));
       for (const source of match.sources) row.append(checkLink(source.title, source.url));
       item.append(row);
     }

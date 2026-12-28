@@ -18,7 +18,7 @@ from .quiz_pages import ATTEMPT, nav_map, page_info
 UPLOAD_MODULES = {"assign", "assignauto", "assignpractice"}
 FORM_TARGETS = {f"/mod/{module}/view.php" for module in UPLOAD_MODULES}
 FORM_TARGETS.update({"/mod/quiz/startattempt.php", "/mod/quiz/processattempt.php"})
-SUPPORTED_QUESTIONS = {"multichoice", "truefalse", "shortanswer", "numerical", "match", "essay", "description"}
+SUPPORTED_QUESTIONS = {"multichoice", "truefalse", "shortanswer", "numerical", "match", "essay", "description", "gapselect", "multianswer"}
 
 
 def upload_extensions(form, upload):
@@ -154,18 +154,25 @@ class ActivityForms:
             if form.select_one(".filemanager") and not upload:
                 continue
             questions = form.select(".que")
-            if any(not SUPPORTED_QUESTIONS.intersection(q.get("class", [])) for q in questions):
+            unsupported = [q.get("class", []) for q in questions if not SUPPORTED_QUESTIONS.intersection(q.get("class", []))]
+            if unsupported:
+                logger.warning("unsupported_quiz_question types=%s", unsupported[:5])
                 continue
             groups = []
             allowed = {}
             for area in questions or [form]:
                 widgets = []
+                gap_index = 0
+                is_gap = bool({"gapselect", "multianswer"}.intersection(area.get("class", [])))
                 for node in area.select("input[name],textarea[name],select[name]"):
                     kind = node.get("type", "text") if node.name == "input" else node.name
                     if node.has_attr("disabled") or kind not in {"text", "password", "number", "checkbox", "radio", "textarea", "select"}:
                         continue
                     name = node["name"]
                     label, labels = answer_label(node, form)
+                    if is_gap and label == "Ответ":
+                        gap_index += 1
+                        label = f"Пропуск {gap_index}"
                     options = [{"value": opt.get("value", ""), "label": opt.get_text(" ", strip=True)} for opt in node.select("option:not([disabled])")]
                     value = node.get_text() if kind == "textarea" else node.get("value", "1" if kind in {"checkbox", "radio"} else "")
                     if kind == "select":

@@ -1,6 +1,6 @@
 """Start GTK compositor-driven moves from real button events."""
 
-from webview.platforms.gtk import BrowserView, glib
+from webview.platforms.gtk import BrowserView, glib, webkit
 
 _press = {}
 
@@ -19,8 +19,21 @@ def track_press(uid):
         _press.pop(uid, None)
         return False
 
+    def block_file_drop(widget, decision, decision_type):
+        if type(decision) is not webkit.NavigationPolicyDecision:
+            return False
+        uri = decision.get_navigation_action().get_request().get_uri() or ""
+        if not uri.startswith("file://"):
+            return False
+        current = widget.get_uri() or ""
+        if current and uri.split("#", 1)[0].split("?", 1)[0] != current.split("#", 1)[0].split("?", 1)[0]:
+            decision.ignore()
+            return True
+        return False
+
     view.webview.connect("button-press-event", remember)
     view.webview.connect("button-release-event", release)
+    view.webview.connect("decide-policy", block_file_drop)
     view.window.connect("destroy", lambda _: _press.pop(uid, None))
 
 

@@ -586,8 +586,7 @@ class QuizUploadRulesTests(unittest.TestCase):
 
 
 class AssignmentFormatTests(unittest.TestCase):
-    def test_pdf_draft_with_cover_and_table(self):
-        import pypdfium2
+    def test_pdf_draft_saves_word_only(self):
         bridge = SimpleNamespace(_update_gate=threading.Lock(), _restarting=False, _update_work=0,
                                  client=MagicMock(), _lock=MagicMock(), _study_config=MagicMock(), _study_ai=MagicMock(), window=MagicMock())
         bridge.client.username = "test"
@@ -602,20 +601,31 @@ class AssignmentFormatTests(unittest.TestCase):
             result = app.Bridge.study_assignment_doc(bridge, "Экология", "", "Задание 1", "Задание 1", "",
                 "Заполните таблицу", {"name":"Тест Пример", "group":"1", "specialty":"Пример"}, "pdf")
             self.assertTrue(result.get("saved"), result)
-            self.assertTrue(bridge.window.create_file_dialog.call_args.kwargs["save_filename"].endswith(".pdf"))
+            self.assertTrue(result.get("requiresPdf"))
+            self.assertTrue(bridge.window.create_file_dialog.call_args.kwargs["save_filename"].endswith(".docx"))
+            self.assertFalse(path.exists())
             with ZipFile(path.with_suffix(".docx")) as archive:
                 xml = archive.read("word/document.xml").decode()
                 self.assertIn("<w:tbl>", xml)
                 self.assertIn("<w:pageBreakBefore/>", xml)
                 self.assertNotIn("txbxContent", xml)
                 self.assertIn('w:sz w:val="28"', archive.read("word/styles.xml").decode())
-            with pypdfium2.PdfDocument(path) as pdf:
-                self.assertEqual(len(pdf), 2)
-                for index, expected in enumerate(("Тест Пример", "Значение")):
-                    page = pdf[index]
-                    text = page.get_textpage()
-                    try:
-                        self.assertIn(expected, text.get_text_bounded())
-                    finally:
-                        text.close()
-                        page.close()
+
+    def test_cancelled_draft_skips_save_dialog(self):
+        bridge = SimpleNamespace(_update_gate=threading.Lock(), _restarting=False, _update_work=0,
+                                 client=MagicMock(), _lock=MagicMock(), _study_config=MagicMock(), _study_ai=MagicMock(), window=MagicMock())
+        bridge.client.username = "test"
+        bridge._study_config.return_value = {"key": "fixture"}
+
+        def cancel_during_ai(*_args):
+            app.Bridge.cancel_assignment_draft(bridge)
+            return [{"heading": "Ответ", "paragraphs": ["Пример"]}]
+
+        bridge._study_ai.assignment.side_effect = cancel_during_ai
+        with patch.object(app.content_cache, "store"):
+            result = app.Bridge.study_assignment_doc(bridge, "Экология", "", "Задание 1", "Задание 1", "",
+                "Опишите пример", {"name":"Тест Пример", "group":"1", "specialty":"Пример"}, "docx")
+        self.assertTrue(result.get("ok"))
+        self.assertFalse(result.get("saved"))
+        self.assertTrue(result.get("cancelled"))
+        bridge.window.create_file_dialog.assert_not_called()

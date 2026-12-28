@@ -54,3 +54,40 @@ class CoursePresentationTests(unittest.TestCase):
             soup = BeautifulSoup(f'<main id="region-main"><table><tr><th>{label}</th></tr>'
                                  f'<tr><td>{value}</td></tr></table></main>', "html.parser")
             self.assertEqual(quiz_result_details(soup, soup.table)[0]["children"], [expected])
+
+    def test_ungraded_completed_attempt_shows_pending_status(self):
+        html = (
+            '<main id="region-main">'
+            '<p>Проходная оценка: 10,00 из 32,00</p>'
+            '<p>Итоговая оценка: 0,00 из 32,00</p>'
+            '<p>Разрешено попыток: 7</p>'
+            '<table><tr><th>Попытка</th><th>Состояние</th><th>Оценка</th></tr>'
+            '<tr><td>4</td><td>Завершен</td><td>Еще не оценено</td></tr></table>'
+            '</main>'
+        )
+        soup = BeautifulSoup(html, "html.parser")
+        lines = [item["children"][0] for item in quiz_result_details(soup, soup.table)]
+        self.assertIn("Статус: на оценивании", lines)
+        self.assertNotIn("Тест: не сдан", lines)
+        self.assertIn("Попыток: 1 из 7", lines)
+
+    def test_gapselect_quiz_form_supported(self):
+        from sdo_reborn.activity_forms import ActivityForms
+        html = (
+            '<div id="region-main">'
+            '<form method="post" action="https://sdo.i-spo.ru/mod/quiz/processattempt.php?cmid=1">'
+            '<input type="hidden" name="sesskey" value="abc">'
+            '<input type="hidden" name="attempt" value="1">'
+            '<div class="que gapselect deferredfeedback notyetanswered">'
+            '<div class="qtext">Choose <select name="q1:1_p1"><option value="0"></option><option value="1">Hello</option></select> and '
+            '<select name="q1:1_p2"><option value="0"></option><option value="1">Bye</option></select></div>'
+            '</div>'
+            '<input type="submit" name="next" value="Следующая страница">'
+            '</form></div>'
+        )
+        soup = BeautifulSoup(html, "html.parser")
+        forms = ActivityForms(MagicMock()).describe(soup, "https://sdo.i-spo.ru/mod/quiz/attempt.php?attempt=1&cmid=1", lambda node, _u: node.get_text(" ", strip=True) if node else "")
+        self.assertEqual(len(forms), 1)
+        widgets = forms[0]["groups"][0]["widgets"]
+        self.assertEqual([w["label"] for w in widgets], ["Пропуск 1", "Пропуск 2"])
+        self.assertEqual([w["kind"] for w in widgets], ["select", "select"])

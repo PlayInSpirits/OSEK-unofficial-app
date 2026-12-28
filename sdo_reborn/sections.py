@@ -178,6 +178,16 @@ def quiz_result_details(soup, history):
     threshold = re.search(r"Проходная оценка\s*:\s*" + ratio, text, re.IGNORECASE)
     grade = re.search(r"(?:Высшая оценка|Итоговая оценка|Ваша оценка)\s*:\s*" + ratio, text, re.IGNORECASE)
     value = lambda raw: Decimal(raw.replace(",", "."))
+    state_column = headers.index("состояние") if "состояние" in headers else None
+    pending_grading = False
+    for row in rows[1:]:
+        cells = row.find_all(["td", "th"], recursive=False)
+        if state_column is not None and len(cells) > state_column:
+            if not re.match(r"Заверш", cells[state_column].get_text(strip=True), re.IGNORECASE):
+                continue
+        if re.search(r"ещ[её]\s+не\s+оценен|не\s+оценен[оа]?|not\s+yet\s+graded", row.get_text(" ", strip=True), re.IGNORECASE):
+            pending_grading = True
+            break
     title = "Полученная оценка"
     if grade:
         earned, maximum = map(value, grade.groups())
@@ -199,6 +209,8 @@ def quiz_result_details(soup, history):
                     title = "Баллы"
                 break
         if not marks or (len(marks) != 1 and not re.search(r"Метод оценивания\s*:\s*Высшая оценка", text, re.IGNORECASE)):
+            if pending_grading:
+                return [{"tag": "p", "attrs": {}, "children": ["Статус: на оценивании"]}]
             return quiz_verdict(soup)
         earned, maximum = max(marks), value(maximum_match[1])
     fmt = lambda n: f"{n:.2f}".replace(".", ",")
@@ -207,10 +219,14 @@ def quiz_result_details(soup, history):
         required, scale = map(value, threshold.groups())
         if scale > 0:
             passed = earned * scale >= required * maximum
-            facts.append("Тест: сдан" if passed else "Тест: не сдан")
+            if passed:
+                facts.append("Тест: сдан")
+            elif pending_grading:
+                facts.append("Статус: на оценивании")
+            else:
+                facts.append("Тест: не сдан")
             if not passed:
                 limit = re.search(r"(?:Разрешено попыток|Попыток разрешено|Количество попыток)\s*:\s*(\d+|не ограничено|неограниченно)", text, re.IGNORECASE)
-                state_column = headers.index("состояние") if "состояние" in headers else None
                 completed = 0
                 for row in rows[1:] if state_column is not None else []:
                     cells = row.find_all(["td", "th"], recursive=False)
@@ -218,6 +234,8 @@ def quiz_result_details(soup, history):
                         completed += 1
                 if completed:
                     facts.append(f"Попыток: {completed}" + (f" из {limit[1]}" if limit else " · лимит не указан"))
+    elif pending_grading:
+        facts.append("Статус: на оценивании")
     details = [{"tag": "p", "attrs": {}, "children": [fact]} for fact in facts]
     return details if len(facts) > 1 else details + quiz_verdict(soup)
 

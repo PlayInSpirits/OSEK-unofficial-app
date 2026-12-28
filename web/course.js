@@ -45,16 +45,35 @@ function colorQuizGrades(content, url) {
   const limit = paragraphs.find(p => /^Проходная оценка/i.test(p.textContent));
   const threshold = limit && numericResult(limit.textContent);
   const verdict = paragraphs.find(p => /^(?:Тест:?\s*)?(?:не ?)?(?:сдан|зач[её]т|зачт[её]но)[.!]?$/i.test(p.textContent));
+  const pending = paragraphs.find(p => /^(?:Статус:?\s*)?(?:на\s+оценивани[ие]|ожидает\s+проверк[иу]|на\s+проверк[еи])[.!]?$/i.test(p.textContent.trim()));
   const pass = verdict ? !/не ?(?:сдан|зач)/i.test(verdict.textContent) : null;
+  const waiting = Boolean(pending) && pass !== true;
   const grade = paragraphs.find(p => /^(Полученная оценка|Баллы):/i.test(p.textContent));
   const mark = grade && numericResult(grade.textContent);
-  if (grade) grade.dataset.tone = gradeTone(mark, pass, threshold);
+  if (grade) grade.dataset.tone = waiting ? 'yellow' : gradeTone(mark, pass, threshold);
   if (verdict) verdict.dataset.tone = gradeTone(mark, pass, threshold);
+  if (pending) pending.dataset.tone = 'yellow';
   const address = new URL(url);
   const id = address.searchParams.get('id');
   if (id && address.pathname === '/mod/quiz/view.php') {
     courseGrades.delete(id);
-    if (mark || verdict) courseGrades.set(id, {mark, pass, threshold});
+    if (mark || verdict || waiting) courseGrades.set(id, {mark, pass, threshold, waiting});
+  } else if (id && /^\/mod\/assign(?:auto|practice)?\/view\.php$/.test(address.pathname)) {
+    const rows = [...content.querySelectorAll('tr')];
+    const rowValue = labelRe => {
+      const row = rows.find(r => r.cells.length >= 2 && labelRe.test(r.cells[0].textContent.trim()));
+      return row ? row.cells[1].textContent.replace(/\s+/g, ' ').trim() : '';
+    };
+    const answerState = rowValue(/^(?:состояние\s+ответа|ответ\s+на\s+задание)/i);
+    const gradeState = rowValue(/^(?:состояние\s+оценивани|оценка)/i);
+    const hasSubmitted = /отправлено\s+для\s+оценивани|ответ\s+прикрепл[её]н|на\s+проверк[еи]|ожидает\s+проверк|submitted\s+for\s+grading/i.test(answerState)
+      && !/не\s+отправлено|нет\s+ответа|черновик/i.test(answerState);
+    const assignMark = numericResult(gradeState);
+    const graded = /оценено|зачт[её]но|не\s+зачт[её]но/i.test(gradeState) && !/не\s+оценено/i.test(gradeState);
+    courseGrades.delete(id);
+    if (hasSubmitted && !graded && !assignMark) {
+      courseGrades.set(id, {mark: null, pass: null, threshold: null, waiting: true, waitingLabel: 'Отправлено · На проверке'});
+    }
   }
   for (const table of content.querySelectorAll('.quiz-results-overview')) {
     const rows = [...table.rows];
@@ -73,24 +92,32 @@ function colorQuizGrades(content, url) {
 
 function courseState(item, required) {
   const raw = item.completion || '';
-  let saved = item.kind === 'quiz' && item.url && courseGrades.get(new URL(item.url).searchParams.get('id'));
-  if (item.grade || (saved?.pass === false && item.completed) ||
-      (saved?.pass && item.completed === false)) saved = null;
-  const mark = numericResult(item.grade || '') || saved?.mark;
-  const failed = /не удалось выполнить|failed:|незач[её]т|не зачт[её]н|не сдан/i.test(raw + ' ' + (item.grade || ''));
-  const waiting = !failed && /ожидает проверк|на проверке|ожидается проверка|awaiting grading/i.test(raw + ' ' + (item.grade || ''));
+  const isGradedItem = item.kind === 'quiz' || /^assign/.test(item.kind || '');
+  let saved = isGradedItem && item.url && courseGrades.get(new URL(item.url).searchParams.get('id'));
+  const itemMark = numericResult(item.grade || '');
+  if (saved?.waiting) {
+    if (item.completed === true || (itemMark && (!saved.mark || itemMark.label !== saved.mark.label))) saved = null;
+  } else if (item.grade || (saved?.pass === false && item.completed) ||
+      (saved?.pass && item.completed === false)) {
+    saved = null;
+  }
+  const mark = itemMark || saved?.mark;
   const verdict = /^(зач[её]т|зачт[её]но|сдан)$/i.test(item.grade || raw);
-  const pass = failed ? false : verdict ? true : saved?.pass;
+  const waitingText = /ожидает проверк|на проверке|ожидается проверка|на оценивани|ещ[её] не оценен|awaiting grading/i.test(raw + ' ' + (item.grade || ''));
+  const waiting = Boolean(saved?.waiting) || (!verdict && waitingText);
+  const failed = !waiting && /не удалось выполнить|failed:|незач[её]т|не зачт[её]н|не сдан/i.test(raw + ' ' + (item.grade || ''));
+  const pass = failed ? false : waiting ? null : verdict ? true : saved?.pass;
   const goals = raw.split(/(?=(?:Надо сделать|Выполнено|Не удалось выполнить|Done|To do|Failed)\s*:)/i)
     .filter(part => /^(?:Надо сделать|Сделать|To do)\s*:/i.test(part))
     .map(part => part.slice(part.indexOf(':') + 1).trim()).filter(goal => !/^завершить$/i.test(goal));
   const done = !waiting && pass !== false && (item.completed ?? pass ?? false);
   const tracked = item.completed != null || required || waiting || pass != null;
+  const waitingBadge = saved?.waitingLabel || (saved?.waiting || /на оценивани|не оценен/i.test(raw + ' ' + (item.grade || '')) ? 'На оценивании' : 'Надо сделать');
   const label = pass === false ? 'Не засчитано' + (/проходной балл/i.test(raw) ? ' · Проходной балл не получен' : '')
-    : done ? 'Выполнено' : waiting ? 'Надо сделать' : ['Надо сделать', ...new Set(goals)].join(' · ');
+    : done ? 'Выполнено' : waiting ? waitingBadge : ['Надо сделать', ...new Set(goals)].join(' · ');
   return {tracked, done, waiting, label, tone:pass === false ? 'bad' : done ? 'good' : waiting ? 'yellow' : 'todo',
     grade:mark?.label || (waiting ? '' : item.grade) || (pass != null && !failed && !waiting ? (pass ? 'Зачёт' : 'Незачёт') : ''),
-    gradeColor:gradeTone(mark, pass ?? (done && /проходной балл/i.test(raw) ? true : null), saved?.threshold)};
+    gradeColor:waiting ? 'yellow' : gradeTone(mark, pass ?? (done && /проходной балл/i.test(raw) ? true : null), saved?.threshold)};
 }
 
 function addCourseState(body, state) {
