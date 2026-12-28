@@ -3846,11 +3846,55 @@ async function selectCourse(course, keepVisible = false, verifiedTopics=null, bo
   if (!result.data.items.length) { empty($('assignment-list'), 'СДО не вернула темы курса.'); return; }
   const topics = result.data.items.map(item => ({...item, url:readOnly ? '' : item.url, description:materialLabels[item.kind] || ''}));
   const reference = {course, topics};
-  renderCourse(topics, id, readOnly ? false : onlyPending, (url, title, item) => {
-    const known=homePlanCache.get(String(course.program)) || [];
-    const allowed=known.find(r=>r.title===course.title && String(r.semester)===String(course.semester) && courseKey(r.url)===courseKey(course.url) && canOpenPlanItem(r));
-    const knownState=planMeta.get(String(course.program))?.semesters?.find(r=>String(r.semester)===String(course.semester))?.status;
-    if(bookmark && !allowed && (['loaded','locked','empty'].includes(knownState) || isCourseActivity(item))) return;
+  renderCourse(topics, id, readOnly ? false : onlyPending, async (url, title, item) => {
+    const progId = String(course.program || '');
+    const sem = String(course.semester || '');
+    const known = homePlanCache.get(progId) || [];
+    const allowed = known.find(r => r.title === course.title && String(r.semester) === sem && courseKey(r.url) === courseKey(course.url) && canOpenPlanItem(r));
+    const knownState = planMeta.get(progId)?.semesters?.find(r => String(r.semester) === sem)?.status;
+    if (bookmark && !allowed) {
+      if (['loaded', 'locked', 'empty'].includes(knownState)) {
+        showMessage('Учебный план не подтвердил доступ к этому заданию.');
+        return;
+      }
+      if (isCourseActivity(item)) {
+        const api = window.pywebview?.api;
+        if (!api?.saved_plan_target || !homeCacheOwner || !progId || !sem) {
+          showMessage('Подождите подтверждения доступа к дисциплине.');
+          return;
+        }
+        const account = accountVersion, owner = homeCacheOwner;
+        const release = holdStudyNavigation('course');
+        showMessage('Проверяю доступ к заданию…');
+        try {
+          const result = await api.saved_plan_target(owner, progId, sem, {
+            kind: 'course', title: course.title, courseId: String(course.course_id || id),
+          });
+          if (account !== accountVersion || owner !== homeCacheOwner) return;
+          const scope = result?.ok ? result.data : null;
+          const verified = scope?.items?.[scope.index];
+          if (!verified || !canOpenPlanItem(verified) || courseKey(verified.url) !== courseKey(course.url)) {
+            showMessage(result?.error || 'Учебный план не подтвердил доступ к этому заданию.');
+            return;
+          }
+          const partial = scope.semester?.status === 'partial';
+          const previous = homePlanCache.get(progId) || [], meta = planMeta.get(progId);
+          const complete = !partial && meta?.complete === true && !meta.stale;
+          applyProgramPlan(progId, {
+            ok: true, complete, selectedSemester: scope.selectedSemester,
+            semesters: [...(meta?.semesters || []).filter(r => String(r.semester) !== sem), scope.semester],
+            items: [...previous.filter(r => String(r.semester) !== sem), ...scope.items],
+            diagnostics: meta?.diagnostics,
+          }, partial);
+          $('message').classList.add('hidden');
+        } catch (error) {
+          if (account === accountVersion) showMessage(error?.message || 'Не удалось проверить доступ к заданию.');
+          return;
+        } finally {
+          release();
+        }
+      }
+    }
     openMaterial(url, title, isCourseActivity(item) ? reference : null);
   }, keepVisible);
   if (readOnly) {
