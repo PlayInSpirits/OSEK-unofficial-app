@@ -175,6 +175,7 @@ class StudyAI:
                     "type": "ARRAY", "items": {"type": "OBJECT", "properties": {
                         "heading": {"type": "STRING"},
                         "paragraphs": {"type": "ARRAY", "items": {"type": "STRING"}},
+                        "laws": {"type": "ARRAY", "items": {"type": "STRING"}},
                     }, "required": ["heading", "paragraphs"]}}))
             if attachments:
                 if kind != "assignment":

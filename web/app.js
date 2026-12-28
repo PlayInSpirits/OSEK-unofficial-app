@@ -1533,8 +1533,11 @@ function assignmentDraftButton(reading, status, essayForm, output, rules) {
     const topic = source?.title.replace(/^\s*(?:тем[аыуе]|topic|unit|lesson)\s*№?\s*\d+(?:\.\d+)*[. :–-]*/i, '').trim() || source?.title;
     const title = reading.title || 'Задание';
     const courseTitle = reading.reference?.course?.title || reading.course?.title || '';
+    const topicNums = options.map(item => assignmentTopicNumber(item.title, true)).filter(Boolean);
+    const essayTopics = topicNums.length > 1 ? `Темы ${topicNums[0]}–${topicNums[topicNums.length - 1]}`
+      : topicNums.length === 1 ? `Тема ${topicNums[0]}` : title;
     const args = essayForm
-      ? [courseTitle, '', title, title, '',
+      ? [courseTitle, '', title, essayTopics, '',
          essayForm.querySelector('.activity-question-text')?.innerText.trim() || '']
       : [courseTitle, assignmentTopicNumber(source.title, true), topic, source.title, source.url, instructions];
     button.disabled = true;
@@ -5258,8 +5261,7 @@ const documentGroups = {
       ['wiki', 'Википедия', 'Справочные материалы · текст найденных страниц.']],
     services: [...externalDocumentServices, ['Антиплагиат.ру', 'Тариф «Бесплатный»: открытый интернет и краткий отчёт. Требуется аккаунт.', 'https://antiplagiat.ru/'],
       ['Quetext', 'Бесплатный тариф для коротких текстов. Подходит для проверки фрагмента работы.', 'https://www.quetext.com/'],
-      ['Руконтекст', 'Проверка через учебное заведение по билету преподавателя. Самостоятельная проверка платная.', 'https://text.rucont.ru/'],
-      ['ВКР-ВУЗ.РФ', 'Требуется учётная запись от учебного заведения. Ссылка ведёт на инструкцию вуза.', 'https://kbsu.ru/wp-content/uploads/2016/04/Instruktsiya-dlya-obuchayushhihsya-i-prepodavatelej-na-platforme-VKR-VUZ.-RF.pdf', 'Открыть инструкцию ↗']],
+      ['Руконтекст', 'Проверка через учебное заведение по билету преподавателя. Самостоятельная проверка платная.', 'https://text.rucont.ru/']],
   },
 };
 let chosenDocument = null;

@@ -840,8 +840,16 @@ class Bridge:
                         break
             if not valid_tasks or (wants_tables and not any(task.get("tables") for task in tasks)):
                 raise AIError("Gemini вернул неполные задания. Попробуйте ещё раз.")
+            laws = []
+            for task in tasks:
+                raw_laws = task.get("laws", [])
+                if isinstance(raw_laws, list):
+                    for item in raw_laws:
+                        if isinstance(item, str) and item.strip():
+                            laws.append(item.strip())
+                            break
             draft = document(course, number, title, student["name"], student["group"], student["specialty"],
-                             tasks, source_title)
+                             tasks, source_title, laws=laws, instructions=instructions)
             suggestion = filename(course, number, **student, assignment=title if essay else "", instructions=instructions)
             if self.client.username != username:
                 raise AIError("Учётная запись изменилась.")
