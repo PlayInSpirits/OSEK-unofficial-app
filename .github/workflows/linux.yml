@@ -2,7 +2,7 @@ name: OSEK Linux CI
 
 on:
   push:
-    branches: [codex/linux, main]
+    branches: [main]
     tags: ['OSEK-v*']
   workflow_dispatch:
 
@@ -21,7 +21,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-venv python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 libwebkit2gtk-4.1-0 ffmpeg
+          sudo apt-get install -y python3-venv python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 libwebkit2gtk-4.1-0 ffmpeg zstd gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -39,7 +39,7 @@ jobs:
           node --check web/app.js
 
   release:
-    if: github.repository == 'PlayInSpirits/OSEK-unofficial-app' && github.ref_type == 'tag'
+    if: github.repository == 'PlayInSpirits/OSEK-unofficial-app' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -49,16 +49,17 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-venv python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 libwebkit2gtk-4.1-0 ffmpeg
+          sudo apt-get install -y python3-venv python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1 libwebkit2gtk-4.1-0 ffmpeg zstd gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
-      - name: Read release version
+      - name: Read release version and notes
         id: meta
         run: |
           version=$(<web/version.txt)
           version=${version%$'\r'}
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "short=${version%.0}" >> "$GITHUB_OUTPUT"
+          awk 'NR==1{print; next} /^---$/{exit} {print}' "ИЗМЕНЕНИЯ.md" > "$RUNNER_TEMP/release-notes.md"
       - name: Build and verify Linux archive
         run: |
           /usr/bin/python3 -m venv --system-site-packages "$RUNNER_TEMP/osek-release-venv"
@@ -69,4 +70,5 @@ jobs:
         with:
           tag_name: OSEK-v${{ steps.meta.outputs.short }}
           name: OSEK v${{ steps.meta.outputs.short }}
+          body_path: ${{ runner.temp }}/release-notes.md
           files: dist/OSEK-Linux-v${{ steps.meta.outputs.version }}-x86_64.tar.gz

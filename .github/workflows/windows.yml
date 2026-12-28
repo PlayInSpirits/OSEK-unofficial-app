@@ -30,7 +30,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt py2exe pywin32 pywin32-ctypes
-      - name: Read release version
+      - name: Read release version and notes
         id: meta
         shell: pwsh
         run: |
@@ -38,6 +38,8 @@ jobs:
           $short = $version -replace '\.0$', ''
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "short=$short" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $notes = ((Get-Content -Raw -Encoding utf8 "ИЗМЕНЕНИЯ.md") -split "(?m)^---\s*$")[0].Trim()
+          $notes | Set-Content -Encoding utf8 -Path "$env:RUNNER_TEMP\release-notes.md"
       - name: Locate WebView2 runtime
         id: wv2
         shell: pwsh
@@ -57,4 +59,5 @@ jobs:
         with:
           tag_name: OSEK-v${{ steps.meta.outputs.short }}
           name: OSEK v${{ steps.meta.outputs.short }}
+          body_path: ${{ runner.temp }}/release-notes.md
           files: dist/OSEK-Windows-v${{ steps.meta.outputs.short }}.zip
