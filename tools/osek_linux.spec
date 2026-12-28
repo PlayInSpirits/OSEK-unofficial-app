@@ -3,17 +3,29 @@ from pathlib import Path
 from PyInstaller.utils.hooks import collect_all
 
 root = Path(SPECPATH).parent
+gst_dir = next(
+    (p for p in (Path('/usr/lib/gstreamer-1.0'), Path('/usr/lib/x86_64-linux-gnu/gstreamer-1.0')) if p.is_dir()),
+    Path('/usr/lib/gstreamer-1.0'),
+)
+gst_scanner = next(
+    (p for p in (
+        Path('/usr/lib/gstreamer-1.0/gst-plugin-scanner'),
+        Path('/usr/lib/x86_64-linux-gnu/gstreamer1.0/gstreamer-1.0/gst-plugin-scanner'),
+        Path('/usr/lib/gstreamer1.0/gstreamer-1.0/gst-plugin-scanner'),
+    ) if p.is_file()),
+    Path('/usr/lib/gstreamer-1.0/gst-plugin-scanner'),
+)
 
 datas = [(str(root / 'web'), 'web'), (str(root / 'assets/icon.png'), 'assets')]
 binaries = [(str(root / 'rust/target/release/osek-linux-core'), '.')]
 binaries += [(str(root / 'build/media/libgstlibav.so'), 'gstreamer-1.0'),
-             ('/usr/lib/gstreamer-1.0/gst-plugin-scanner', 'gstreamer-1.0')]
+             (str(gst_scanner), 'gstreamer-1.0')]
 datas += [(str(root / 'build/media/SOURCE.txt'), 'gstreamer-1.0')]
 # Bundle the playback graph too: a relocated GStreamer library cannot find host plugins reliably.
 media_plugins = ('coreelements', 'playback', 'typefindfunctions', 'isomp4', 'audioconvert',
                  'audioresample', 'audioparsers', 'wavparse', 'autodetect', 'pulseaudio', 'volume',
                  'videoconvertscale', 'app', 'matroska', 'ogg', 'vorbis', 'opus', 'vpx')
-binaries += [(f'/usr/lib/gstreamer-1.0/libgst{name}.so', 'gstreamer-1.0') for name in media_plugins]
+binaries += [(str(gst_dir / f'libgst{name}.so'), 'gstreamer-1.0') for name in media_plugins]
 
 hiddenimports = ['webview.platforms.gtk', 'keyring.backends.SecretService', 'gi.repository.Gtk', 'gi.repository.WebKit2',
                  'gi.repository.AyatanaAppIndicator3']
