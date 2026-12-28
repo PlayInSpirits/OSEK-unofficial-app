@@ -13,6 +13,16 @@ PACKAGE_SHA256 = '92b440cc9cdbcd89523c6b86af75256cbe4c8fcf5257f86bbff0a38dce31b7
 def main():
     directory = Path(__file__).resolve().parent.parent / 'build/media'
     directory.mkdir(parents=True, exist_ok=True)
+    for host_plugin in (
+        Path('/usr/lib/x86_64-linux-gnu/gstreamer-1.0/libgstlibav.so'),
+        Path('/usr/lib/gstreamer-1.0/libgstlibav.so'),
+    ):
+        if host_plugin.is_file():
+            data = host_plugin.read_bytes()
+            if data.startswith(b'\x7fELF'):
+                (directory / 'libgstlibav.so').write_bytes(data)
+                (directory / 'SOURCE.txt').write_text(f'gst-libav (host system)\n{host_plugin}\n')
+                return
     package = directory / 'gst-libav.pkg.tar.zst'
     if not package.exists() or hashlib.sha256(package.read_bytes()).hexdigest() != PACKAGE_SHA256:
         with requests.get(PACKAGE_URL, timeout=30, stream=True) as response:
