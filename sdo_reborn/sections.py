@@ -128,16 +128,29 @@ def quiz_start_details(soup):
 
 
 def quiz_time_left(soup):
+    for node in soup.select("[data-timeleft], [data-seconds-left], [data-remaining]"):
+        for attr in ("data-timeleft", "data-seconds-left", "data-remaining"):
+            raw = str(node.get(attr, "")).strip()
+            if raw.isdigit() and int(raw) > 0:
+                return int(raw)
     for script in soup.find_all("script"):
         source = script.get_text()
-        match = re.search(r"(?:M\.mod_quiz\.)?timer\.init\s*\([^,]+,\s*(\d+)", source)
-        if match:
-            seconds = int(match.group(1))
-            if seconds > 0:
-                return seconds
-    node = soup.select_one("#quiz-time-left")
-    if node:
-        parts = re.fullmatch(r"\s*(?:(\d+):)?(\d{1,2}):(\d{2})\s*", node.get_text(" ", strip=True))
+        for pattern in (
+            r"(?:M\.mod_quiz\.)?timer\.init\s*\(\s*(?:[^,()]+,\s*)?(\d+)\b",
+            r"[\"']timeleft[\"']\s*:\s*(\d+)\b",
+            r"\btimeleft\s*=\s*(\d+)\b",
+            r"init_timer\s*\(\s*(?:[^,()]+,\s*)?(\d+)\b",
+        ):
+            match = re.search(pattern, source)
+            if match:
+                seconds = int(match.group(1))
+                if seconds > 0:
+                    return seconds
+    for selector in ("#quiz-time-left", "#quiz-timer", "#quiz-timer-wrapper", ".quiz-timer"):
+        node = soup.select_one(selector)
+        if not node:
+            continue
+        parts = re.search(r"(?:(\d+):)?(\d{1,2}):(\d{2})", node.get_text(" ", strip=True))
         if parts:
             hours = int(parts.group(1) or 0)
             minutes = int(parts.group(2))

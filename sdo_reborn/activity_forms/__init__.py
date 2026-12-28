@@ -485,10 +485,6 @@ class ActivityForms:
             fields[key] = value
         fields["nextpage"] = str(target_page)
         fields.pop("finishattempt", None)
-        self._attempts.pop(token, None)
-        self._quiz_modules.pop(token, None)
-        self._quiz_nav.pop(token, None)
-        self.pending.pop(token, None)
         response = self.client._request("POST", action, data=fields)
         soup = BeautifulSoup(response.text, "html.parser")
         error = soup.select_one("#region-main .alert-danger, #region-main .error, #region-main .invalid-feedback:not([hidden])")
@@ -496,4 +492,8 @@ class ActivityForms:
             raise SDOError(error.get_text(" ", strip=True)[:350])
         if not self.client._logged_in(response.text):
             raise SDOError("СДО не подтвердила переход между страницами теста.")
+        self._attempts.pop(token, None)
+        self._quiz_modules.pop(token, None)
+        self._quiz_nav.pop(token, None)
+        self.pending.pop(token, None)
         return response.url, soup

@@ -1024,7 +1024,7 @@ function openReader(section, title, url, avatar = '', reference = null, verified
   const stored=[...pausedDrafts].find(([reading])=>reading.section===section && [reading.url,reading.originalUrl].includes(url));
   if (stored) {parkDraft(); paintReaderSnapshot(stored[1]);return;}
   const job = workAddress(section,title,url);
-  if (job && (startupChecking || updateRequired() || updateInstalling) &&
+  if (job && (updateRequired() || updateInstalling) &&
       !activeReadings().some(item => activeReading(item) && sameActivity(item,job))) {
     forbidNewWork(); return;
   }
@@ -1213,12 +1213,17 @@ function paintReader(data, reading) {
     if (!content.hasChildNodes()) empty(content, 'СДО не вернула подробности.');
   }
   mountQuizPanels();
-  if (path === '/mod/quiz/summary.php' && quizDeadlineMs > 0) {
+  if (quizDeadlineMs > 0 && (path === '/mod/quiz/summary.php' || !content.querySelector('.quiz-work'))) {
     content.prepend(createQuizTimerBadge());
   }
 }
 
 function syncQuizResultsNavigation(reading) {
+  const exitBtn = $('reader-exit-attempt');
+  if (exitBtn) {
+    const inAttempt = Boolean(reading && ((quizSession && quizSession === reading) || (parkedQuiz && parkedQuiz.reading === reading)));
+    exitBtn.classList.toggle('hidden', !inAttempt);
+  }
   const button = $('reader-quiz-results');
   button.classList.toggle('hidden', !reading?.quizReviewUrl);
   button.onclick = reading?.quizReviewUrl ? () => openMaterial(reading.quizReviewUrl, '', reading.reference) : null;
@@ -1688,6 +1693,11 @@ function prepareQuiz(form, controls, data = null, reading = null) {
   const buttons = new Array(cards.length);
   async function jumpToRemote(item) {
     if (submittingWork || controls.disabled || !data?.token || !window.pywebview?.api?.quiz_jump_page) return;
+    if (questionAIPending) {
+      const msg = form.querySelector('.study-ai-status') || form.querySelector('[role=status]');
+      if (msg) msg.textContent = 'Дождитесь ответа Gemini перед переходом к другому вопросу.';
+      return;
+    }
     const values = Object.fromEntries(new FormData(form));
     const version = readerVersion;
     submittingWork = true;
@@ -1703,6 +1713,7 @@ function prepareQuiz(form, controls, data = null, reading = null) {
       document.querySelector('main.content').scrollTop = 0;
     } catch (error) {
       if (version === readerVersion) {
+        showMessage(error.message);
         const msg = form.querySelector('[role=status]');
         if (msg) msg.textContent = error.message;
         controls.disabled = false;
@@ -4231,7 +4242,6 @@ function holdUpdate() {
   return () => {if (!released) {released = true; --protectedCalls; queueUpdateSync();}};
 }
 function forbidNewWork() {
-  if (startupChecking) return true;
   if (!updateRequired() && !updateInstalling) return false;
   syncUpdateGate();
   return true;
@@ -4587,6 +4597,25 @@ $('curriculum-semester').addEventListener('change', () => {
 $('curriculum-program').addEventListener('change', () => {
   selectHomeProgram($('curriculum-program').value);
   loadCurriculum();
+});
+$('reader-exit-attempt')?.addEventListener('click', () => {
+  if (submittingWork) return;
+  if (!window.confirm('Выйти из текущей попытки? Несохранённые ответы будут сброшены. На сайте попытка останется в списке, пока не истечёт время или вы не вернётесь к ней.')) return;
+  const targetPage = (readerHistory[0] || quizSession || parkedQuiz?.reading)?.returnPage || 'course';
+  const scrollPos = (readerHistory[0] || quizSession || parkedQuiz?.reading)?.returnScroll || 0;
+  if (quizSession) pausedDrafts.delete(quizSession);
+  if (parkedQuiz?.reading) pausedDrafts.delete(parkedQuiz.reading);
+  for (const r of readerHistory) pausedDrafts.delete(r);
+  quizSession = null;
+  parkedQuiz = null;
+  clearQuizTimer();
+  readerHistory.length = 0;
+  updateQuizBanner();
+  syncQuizResultsNavigation(null);
+  notifyStudyLane();
+  showPage(targetPage === 'reader' ? 'course' : targetPage);
+  if (targetPage === 'course' && displayedCourse) selectCourse(displayedCourse, true);
+  document.querySelector('main.content').scrollTop = scrollPos;
 });
 $('reader-back').addEventListener('click', () => {
   if (submittingWork) return;

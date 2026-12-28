@@ -1634,6 +1634,8 @@ body[data-theme] .app .document-groups input { accent-color: var(--desk-main); }
 #quiz-toolbox .study-ai-status { flex-basis:100%; text-align:right; }
 #quiz-toolbox .study-ai-account { font-size:13px; }
 #quiz-map .quiz-index { padding:clamp(14px,1.8vw,26px); }
+#quiz-map .quiz-index h2 { margin:0 0 6px; line-height:1.25; }
+.quiz-page-meta { display:block; margin:0 0 10px; line-height:1.35; }
 .quiz-numbers { display:grid; grid-template-columns:repeat(auto-fit,minmax(41px,1fr)); gap:8px; margin:16px 0; max-height:min(260px,36vh); overflow:auto; padding:3px; }
 .quiz-numbers button { position:relative; font-size:15px; border-radius:10px; padding:9px 5px; background:var(--desk-card); color:var(--desk-ink); border:1px solid var(--desk-border); }
 .quiz-numbers button.answered { background:#295348;color:#c4f7d8; }
