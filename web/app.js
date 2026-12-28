@@ -123,6 +123,20 @@ function scheduleHomeCache() {
   clearTimeout(cacheTimer); cacheTimer=setTimeout(flushHomeCache,250);
 }
 window.addEventListener('pagehide',flushHomeCache);
+document.addEventListener('click', event => {
+  if (event.target.closest('.custom-select')) return;
+  document.querySelectorAll('.custom-select-menu:not(.hidden)').forEach(menu => {
+    menu.classList.add('hidden');
+    menu.previousElementSibling?.setAttribute('aria-expanded', 'false');
+  });
+});
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Escape') return;
+  document.querySelectorAll('.custom-select-menu:not(.hidden)').forEach(menu => {
+    menu.classList.add('hidden');
+    menu.previousElementSibling?.setAttribute('aria-expanded', 'false');
+  });
+});
 // Prevent WebKitGTK / WebView2 from replacing the app with a dropped local file (PDF, image, HTML).
 function blockFileNavigation(event) {
   const types = Array.from(event.dataTransfer?.types || []);
@@ -1413,6 +1427,70 @@ function makeActivityWidget(widget) {
     input.append(node);
   }
   input.value = widget.value;
+  if (widget.kind === 'select') {
+    label.classList.add('activity-select-field');
+    input.classList.add('custom-select-native');
+    input.tabIndex = -1;
+    input.setAttribute('aria-hidden', 'true');
+    const wrap = element('div', 'custom-select');
+    const trigger = element('button', 'custom-select-trigger');
+    trigger.type = 'button';
+    trigger.setAttribute('aria-haspopup', 'listbox');
+    trigger.setAttribute('aria-expanded', 'false');
+    const triggerText = element('span', 'custom-select-value');
+    const chevron = element('span', 'custom-select-chevron', '▾');
+    chevron.setAttribute('aria-hidden', 'true');
+    trigger.append(triggerText, chevron);
+    const menu = element('div', 'custom-select-menu hidden');
+    menu.setAttribute('role', 'listbox');
+    const optionButtons = [];
+    const syncTrigger = () => {
+      const active = widget.options.find(opt => String(opt.value) === String(input.value));
+      const text = active?.label?.trim() || '';
+      triggerText.textContent = text || 'Выберите ответ…';
+      triggerText.classList.toggle('muted', !text);
+      for (const btn of optionButtons) {
+        btn.classList.toggle('is-selected', btn.dataset.optionValue === String(input.value));
+      }
+    };
+    const closeMenu = () => {
+      menu.classList.add('hidden');
+      trigger.setAttribute('aria-expanded', 'false');
+    };
+    for (const option of widget.options) {
+      const item = element('button', 'custom-select-option');
+      item.type = 'button';
+      item.setAttribute('role', 'option');
+      item.dataset.optionValue = String(option.value);
+      item.dataset.optionText = (option.label || '').trim();
+      const textSpan = element('span', 'custom-select-option-text', option.label?.trim() || '—');
+      item.append(textSpan);
+      item.onclick = () => {
+        input.value = option.value;
+        syncTrigger();
+        closeMenu();
+        input.dispatchEvent(new Event('input', {bubbles: true}));
+        input.dispatchEvent(new Event('change', {bubbles: true}));
+      };
+      optionButtons.push(item);
+      menu.append(item);
+    }
+    trigger.onclick = event => {
+      event.preventDefault();
+      event.stopPropagation();
+      const willOpen = menu.classList.contains('hidden');
+      document.querySelectorAll('.custom-select-menu:not(.hidden)').forEach(other => {
+        other.classList.add('hidden');
+        other.previousElementSibling?.setAttribute('aria-expanded', 'false');
+      });
+      menu.classList.toggle('hidden', !willOpen);
+      trigger.setAttribute('aria-expanded', String(willOpen));
+    };
+    syncTrigger();
+    wrap.append(trigger, menu);
+    label.append(element('span', 'activity-select-label', widget.label), input, wrap);
+    return label;
+  }
   if (widget.kind === 'radio' || widget.kind === 'checkbox') {
     input.checked = widget.checked;
     if (isClearChoice(widget)) label.classList.add('clear-choice');
@@ -1835,13 +1913,20 @@ function prepareQuiz(form, controls, data = null, reading = null) {
       grid.append(button);
     });
   }
+  function isCardAnswered(card) {
+    const selects = [...card.querySelectorAll('select')].filter(el => !el.closest('.activity-flag,.clear-choice'));
+    const others = [...card.querySelectorAll('input,textarea')].filter(el => !el.closest('.activity-flag,.clear-choice'));
+    const allSelectsFilled = selects.length > 0 && selects.every(el => el.value.trim() && el.value !== '0');
+    const anyOtherFilled = others.some(el => ['checkbox','radio'].includes(el.type) ? el.checked : Boolean(el.value.trim()));
+    return selects.length ? (allSelectsFilled && (others.length === 0 || !others.some(el => el.type === 'text' || el.tagName === 'TEXTAREA') || others.every(el => !['text','textarea'].includes(el.type) && el.tagName !== 'TEXTAREA' || el.value.trim()))) : anyOtherFilled;
+  }
   function update() {
     let count = 0;
+    const answeredOnPage = [];
     cards.forEach((card, i) => {
       const marked = Boolean(card.querySelector('.activity-flag input:checked'));
-      const answered = [...card.querySelectorAll('input,textarea,select')].some(input =>
-        !input.closest('.activity-flag,.clear-choice') && (['checkbox','radio'].includes(input.type) ? input.checked :
-          input.value.trim() && !(input.tagName === 'SELECT' && input.value === '0')));
+      const answered = isCardAnswered(card);
+      answeredOnPage.push(answered);
       if (answered) count++;
       const button = buttons[i];
       if (!button) return;
@@ -1854,8 +1939,18 @@ function prepareQuiz(form, controls, data = null, reading = null) {
       button.setAttribute('aria-current', i === current ? 'step' : 'false');
       button.setAttribute('aria-label', 'Вопрос ' + button.textContent + (differs ? ', расхождение с ИИ' : answered ? ', есть ответ' : ', нет ответа') + (marked ? ', отмечен' : ''));
     });
-    progress.value = count;
-    filled.textContent = `Отвечено ${count} из ${cards.length}` + (nav ? ' на странице' : '');
+    if (nav && cards.length === 1) {
+      let localIdx = 0;
+      const totalGlobal = nav.items.length;
+      const answeredGlobal = nav.items.filter(it => it.onPage ? answeredOnPage[localIdx++] : it.answered).length;
+      progress.max = totalGlobal;
+      progress.value = answeredGlobal;
+      filled.textContent = `Отвечено ${answeredGlobal} из ${totalGlobal}`;
+    } else {
+      progress.max = cards.length;
+      progress.value = count;
+      filled.textContent = `Отвечено ${count} из ${cards.length}` + (nav ? ' на странице' : '');
+    }
   }
   function select(index, focus = true) {
     if (controls.disabled || !cards[index]) return;
@@ -1867,7 +1962,10 @@ function prepareQuiz(form, controls, data = null, reading = null) {
       const show = isFinish(button) || (isPreviousPage(button) ? index === 0 : index === cards.length - 1);
       button.classList.toggle('hidden', !show);
     });
-    position.textContent = `Вопрос ${index + 1} из ${cards.length}` + (nav ? ` (стр. ${nav.currentPage + 1})` : '');
+    const activeItem = nav?.items?.find(it => it.onPage && (it.pageIndex || 0) === index);
+    position.textContent = (nav && cards.length === 1 && activeItem)
+      ? `Вопрос ${activeItem.label} из ${nav.items.length}`
+      : `Вопрос ${index + 1} из ${cards.length}` + (nav ? ` (стр. ${nav.currentPage + 1})` : '');
     update();
     if (focus) {
       cards[index].tabIndex = -1;
@@ -2179,12 +2277,16 @@ function renderActivityForm(data, reading) {
         const entry = quizQuestions[questionId];
         if (!entry) continue;
         if (entry.selectControl) {
-          const suggestedTexts = optionIds.map(id => entry.choices[id]?.text).filter(Boolean);
-          entry.selectControl.classList.toggle('study-ai-suggested', suggestedTexts.length > 0);
-          entry.selectControl.querySelector('.quiz-ai-label')?.remove();
-          if (suggestedTexts.length) {
-            entry.selectControl.append(element('small', 'quiz-ai-label', 'Подсказка ИИ: ' + suggestedTexts.join(', ')));
-          }
+          const suggestedTexts = new Set(optionIds.map(id => entry.choices[id]?.text).filter(Boolean));
+          const trigger = entry.selectControl.querySelector('.custom-select-trigger');
+          trigger?.classList.toggle('has-ai-hint', suggestedTexts.size > 0);
+          entry.selectControl.classList.remove('study-ai-suggested');
+          entry.selectControl.querySelectorAll('.custom-select-option').forEach(optBtn => {
+            const suggested = suggestedTexts.has(optBtn.dataset.optionText || '');
+            optBtn.classList.toggle('study-ai-suggested', suggested);
+            optBtn.querySelector('.quiz-ai-label')?.remove();
+            if (suggested) optBtn.append(element('small', 'quiz-ai-label', 'Подсказка ИИ'));
+          });
           continue;
         }
         entry.choices.forEach(({control}, id) => {
@@ -2239,7 +2341,12 @@ function renderActivityForm(data, reading) {
         aiButton.dataset.ready = 'true';
         syncQuestionAIButtons([aiButton]);
       }
-      if (count) status.textContent = `Сохранённые рекомендации: ${count} из ${questions.length}.`;
+      if (count) {
+        const hasSelects = quizQuestions.some(q => q.selectControl);
+        status.textContent = hasSelects
+          ? `Подсказки для страницы: ${count} из ${questions.length}.`
+          : `Сохранённые рекомендации: ${count} из ${questions.length}.`;
+      }
     }).catch(() => {});
   }
   if (quizUpload) controls.append(attachment);

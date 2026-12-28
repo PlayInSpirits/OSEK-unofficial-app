@@ -170,7 +170,7 @@ class ActivityForms:
                         continue
                     name = node["name"]
                     label, labels = answer_label(node, form)
-                    if is_gap and label == "Ответ":
+                    if is_gap and (label == "Ответ" or re.fullmatch(r"(?:blank|пропуск)\s*\d+(?:\s+(?:вопрос|question)\s*\d+)?", label, re.IGNORECASE)):
                         gap_index += 1
                         label = f"Пропуск {gap_index}"
                     options = [{"value": opt.get("value", ""), "label": opt.get_text(" ", strip=True)} for opt in node.select("option:not([disabled])")]
@@ -499,6 +499,12 @@ class ActivityForms:
             raise SDOError(error.get_text(" ", strip=True)[:350])
         if not self.client._logged_in(response.text):
             raise SDOError("СДО не подтвердила переход между страницами теста.")
+        actual_page = parse_qs(urlparse(response.url).query).get("page", ["0"])[0]
+        if actual_page != str(target_page) and target_page in nav_pages:
+            response = self.client._authenticated_response(nav_pages[target_page])
+            if not self.client._logged_in(response.text):
+                raise SDOError("СДО не подтвердила переход между страницами теста.")
+            soup = BeautifulSoup(response.text, "html.parser")
         self._attempts.pop(token, None)
         self._quiz_modules.pop(token, None)
         self._quiz_nav.pop(token, None)
