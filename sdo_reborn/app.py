@@ -651,7 +651,12 @@ class Bridge:
     def study_ai_settings(self):
         state = self._study_keys()
         return {"active": state["active"], "profiles": [
-            {"id": identity, "name": profile["name"], "mode": profile["mode"]}
+            {
+                "id": identity,
+                "name": profile["name"],
+                "mode": profile["mode"],
+                "limits": self._study_ai.key_limits(profile.get("key", "")),
+            }
             for identity, profile in state["profiles"].items() if profile.get("mode") == "gemini"
         ]}
 

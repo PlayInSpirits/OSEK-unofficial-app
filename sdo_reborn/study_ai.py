@@ -1,4 +1,6 @@
 import base64
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import math
@@ -84,7 +86,19 @@ def validate_quiz_answers(questions, answers):
         raise AIError("ИИ не дал рекомендаций по этим вопросам.")
 
 
-def gemini_quota_error(response):
+def _pacific_day(now=None):
+    # Google AI Studio resets daily free-tier quotas at midnight Pacific Time (UTC-8 / UTC-7).
+    ts = time.time() if now is None else now
+    dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+    offset = -7 if 3 < dt.month < 11 else -8
+    return (dt + timedelta(hours=offset)).strftime("%Y-%m-%d")
+
+
+def _key_hash(key):
+    return hashlib.sha256((key or "").encode("utf-8")).hexdigest()[:32]
+
+
+def gemini_quota_info(response):
     try:
         error = response.json().get("error", {})
         details = error.get("details") or []
@@ -111,11 +125,17 @@ def gemini_quota_error(response):
                 labels.add("дневной лимит запросов (RPD)" if "token" not in identifier else "дневной лимит токенов (TPD)")
             elif "perminute" in identifier:
                 labels.add("минутный лимит входных токенов (TPM)" if "token" in identifier else "минутный лимит запросов (RPM)")
+    is_daily = any("(RPD)" in label or "(TPD)" in label for label in labels)
+    return labels, retry, is_daily
+
+
+def gemini_quota_error(response):
+    labels, retry, is_daily = gemini_quota_info(response)
     if labels:
         message = "429 — Gemini: " + ", ".join(sorted(labels)) + "."
     else:
         message = "429 — лимит Gemini исчерпан. Сервис не указал тип квоты. Проверьте раздел Rate Limit в Google AI Studio."
-    if any("(RPD)" in label for label in labels):
+    if is_daily:
         message += " Дневная квота запросов обновляется в полночь по тихоокеанскому времени США."
     elif retry:
         message += f" Повторите попытку не раньше чем через {retry} с."
@@ -126,15 +146,97 @@ class GeminiUnavailable(AIError):
     pass
 
 
+_event_sink = threading.local()
+
+
 class StudyAI:
     def __init__(self, path):
         self.path = path
         self.lock = threading.Lock()
         self.cooldown_until = {"summary": 0, "assignment": 0}
+        self._usage_lock = threading.Lock()
+
+    def _record_key_event(self, key, status, retry=0):
+        if not key:
+            return
+        now = time.time()
+        day = _pacific_day(now)
+        key_id = _key_hash(key)
+        try:
+            with self._usage_lock:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                with closing(sqlite3.connect(self.path)) as db, db:
+                    db.execute("CREATE TABLE IF NOT EXISTS key_usage (key_id TEXT PRIMARY KEY, value TEXT)")
+                    row = db.execute("SELECT value FROM key_usage WHERE key_id=?", (key_id,)).fetchone()
+                    state = json.loads(row[0]) if row else {}
+                    if state.get("day") != day:
+                        state = {"day": day, "today": 0, "recent": [], "status": "ok", "retry_until": 0}
+                    recent = [ts for ts in state.get("recent", []) if now - ts < 60]
+                    if status == "ok":
+                        recent.append(now)
+                        state["today"] = int(state.get("today", 0)) + 1
+                        state["status"] = "ok"
+                        state["retry_until"] = 0
+                    elif status == "day_limit":
+                        state["status"] = "day_limit"
+                        state["retry_until"] = 0
+                    elif status == "minute_limit":
+                        state["status"] = "minute_limit"
+                        state["retry_until"] = now + max(15, int(retry or 60))
+                    elif status == "invalid":
+                        state["status"] = "invalid"
+                        state["retry_until"] = 0
+                    state["recent"] = recent[-100:]
+                    db.execute("INSERT OR REPLACE INTO key_usage VALUES (?, ?)", (key_id, json.dumps(state)))
+        except Exception:
+            logger.exception("key_usage_write_failed")
+
+    def key_limits(self, key):
+        now = time.time()
+        day = _pacific_day(now)
+        default = {"today": 0, "minute": 0, "status": "ok", "retryAfter": 0, "label": "Доступен"}
+        if not key or not self.path.exists():
+            return default
+        try:
+            with self._usage_lock, closing(sqlite3.connect(self.path)) as db:
+                db.execute("CREATE TABLE IF NOT EXISTS key_usage (key_id TEXT PRIMARY KEY, value TEXT)")
+                row = db.execute("SELECT value FROM key_usage WHERE key_id=?", (_key_hash(key),)).fetchone()
+            if not row:
+                return default
+            state = json.loads(row[0])
+            if state.get("day") != day:
+                return default
+            recent = [ts for ts in state.get("recent", []) if now - ts < 60]
+            today = int(state.get("today", 0))
+            status = state.get("status", "ok")
+            retry_until = float(state.get("retry_until", 0) or 0)
+            retry_after = max(0, math.ceil(retry_until - now)) if status == "minute_limit" else 0
+            if status == "minute_limit" and retry_after == 0:
+                status = "ok"
+            if status == "day_limit":
+                label = "Дневной лимит исчерпан (сброс ~10–11:00 МСК)"
+            elif status == "minute_limit":
+                label = f"Минутный лимит · подождите {retry_after} с"
+            elif status == "invalid":
+                label = "Ключ отклонён Gemini"
+            else:
+                label = "Доступен"
+            return {"today": today, "minute": len(recent), "status": status, "retryAfter": retry_after, "label": label}
+        except Exception:
+            logger.exception("key_usage_read_failed")
+            return default
 
     def _timed_request(self, key, kind, payload):
+        def call_direct():
+            prev = getattr(_event_sink, "fn", None)
+            _event_sink.fn = self._record_key_event
+            try:
+                return self.direct(key, kind, payload)
+            finally:
+                _event_sink.fn = prev
+
         if kind in {"quiz", "question"}:
-            return self.direct(key, kind, payload)
+            return call_direct()
         cooldown = "summary" if kind == "pdf_topics" else kind
         now = time.monotonic()
         remaining = math.ceil(self.cooldown_until[cooldown] - now)
@@ -142,7 +244,7 @@ class StudyAI:
             raise AIError(f"До следующего запроса осталось {remaining} с.")
         self.cooldown_until[cooldown] = now + 120
         try:
-            return self.direct(key, kind, payload)
+            return call_direct()
         except GeminiUnavailable:
             self.cooldown_until[cooldown] = 0
             raise
@@ -157,6 +259,7 @@ class StudyAI:
 
     @staticmethod
     def direct(key, kind, payload):
+        on_event = getattr(_event_sink, "fn", None)
         def call(prompt, content, limit, attachments=None):
             generation = {"maxOutputTokens": limit, "thinkingConfig": {"thinkingLevel": "LOW"}}
             if kind == "question":
@@ -218,6 +321,9 @@ class StudyAI:
                 logger.info("gemini_retry kind=%s http=503 attempt=%d delay=%d", kind, attempt, delays[attempt])
             with response:
                 if response.status_code == 429:
+                    _, retry, is_daily = gemini_quota_info(response)
+                    if on_event:
+                        on_event(key, "day_limit" if is_daily else "minute_limit", retry=retry)
                     raise AIError(gemini_quota_error(response))
                 if response.status_code == 503:
                     raise GeminiUnavailable("Gemini временно недоступен (503). Пять попыток без ответа. "
@@ -233,14 +339,20 @@ class StudyAI:
                     if "location" in message or "region" in message:
                         raise AIError("Gemini недоступен из текущего региона подключения.")
                     if response.status_code == 401 or any(str(reason).startswith("API_KEY_") for reason in reasons):
+                        if on_event:
+                            on_event(key, "invalid")
                         raise AIError("Gemini не принял ключ. Проверьте его в Google AI Studio.")
                     if response.status_code == 403:
+                        if on_event:
+                            on_event(key, "invalid")
                         raise AIError("Gemini запретил доступ (403). Проверьте права ключа в Google AI Studio.")
                     if response.status_code == 404:
                         raise AIError("Модель Gemini недоступна для этого проекта (404).")
                     raise AIError("Gemini отклонил параметры запроса (400).")
                 if not 200 <= response.status_code < 300:
                     raise AIError(f"Gemini недоступен (HTTP {response.status_code}). Повторите попытку позже.")
+                if on_event:
+                    on_event(key, "ok")
                 candidates = response.json().get("candidates") or []
                 if not candidates or candidates[0].get("finishReason") != "STOP":
                     logger.warning("gemini_incomplete kind=%s candidates=%d", kind, len(candidates))

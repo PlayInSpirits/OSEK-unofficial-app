@@ -134,6 +134,18 @@ class URLAndSessionTests(unittest.TestCase):
             self.client._authenticated_response('/my/')
         self.assertEqual(request.call_count, 1)
 
+    def test_authenticated_binary_file_response_does_not_relogin(self):
+        self.credentials()
+        pdf_resp = response(url='https://sdo.i-spo.ru/pluginfile.php/1/mod_resource/content/0/file.pdf', body='%PDF-1.4')
+        pdf_resp.headers = {'Content-Type': 'application/pdf'}
+        with (
+            patch.object(self.client.session, 'request', return_value=pdf_resp) as request,
+            patch.object(self.client, 'login') as login,
+        ):
+            self.assertIs(self.client._authenticated_response('/mod/resource/view.php?id=1'), pdf_resp)
+        login.assert_not_called()
+        self.assertEqual(request.call_count, 1)
+
 
 class CourseIntervalTests(unittest.TestCase):
     def test_course_read_counts_wait_time_but_other_requests_keep_pause(self):

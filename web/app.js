@@ -123,19 +123,27 @@ function scheduleHomeCache() {
   clearTimeout(cacheTimer); cacheTimer=setTimeout(flushHomeCache,250);
 }
 window.addEventListener('pagehide',flushHomeCache);
+function closeCustomSelectMenus(except = null) {
+  document.querySelectorAll('.custom-select-menu:not(.hidden)').forEach(menu => {
+    if (except && menu === except) return;
+    menu.classList.add('hidden');
+    menu.classList.remove('open-up');
+    menu.style.maxHeight = '';
+    menu.previousElementSibling?.setAttribute('aria-expanded', 'false');
+    menu.closest('.custom-select')?.classList.remove('is-open');
+    menu.closest('.activity-select-field')?.classList.remove('is-open');
+  });
+}
 document.addEventListener('click', event => {
   if (event.target.closest('.custom-select')) return;
-  document.querySelectorAll('.custom-select-menu:not(.hidden)').forEach(menu => {
-    menu.classList.add('hidden');
-    menu.previousElementSibling?.setAttribute('aria-expanded', 'false');
-  });
+  closeCustomSelectMenus();
 });
 document.addEventListener('keydown', event => {
   if (event.key !== 'Escape') return;
-  document.querySelectorAll('.custom-select-menu:not(.hidden)').forEach(menu => {
-    menu.classList.add('hidden');
-    menu.previousElementSibling?.setAttribute('aria-expanded', 'false');
-  });
+  const focusedMenu = document.activeElement?.closest?.('.custom-select-menu:not(.hidden)');
+  const returnTrigger = focusedMenu?.previousElementSibling;
+  closeCustomSelectMenus();
+  if (returnTrigger?.focus) returnTrigger.focus();
 });
 // Prevent WebKitGTK / WebView2 from replacing the app with a dropped local file (PDF, image, HTML).
 function blockFileNavigation(event) {
@@ -444,7 +452,8 @@ function updateQuizBanner() {
 function readerSnapshot() {
   return {history: readerHistory.slice(), scroll: document.querySelector('main.content').scrollTop,
     title: $('reader-title').textContent, status: $('reader-status').textContent,
-    reference: courseReference, body: [...$('reader-content').childNodes]};
+    reference: courseReference, body: [...$('reader-content').childNodes],
+    quizDeadlineMs};
 }
 
 function parkQuiz() {
@@ -473,6 +482,9 @@ function paintReaderSnapshot(state) {
   syncQuizResultsNavigation(state.history.at(-1));
   $('reader-content').replaceChildren(...state.body);
   syncCourseReference(state.reference);
+  if (state.quizDeadlineMs > Date.now()) {
+    startQuizTimer(Math.ceil((state.quizDeadlineMs - Date.now()) / 1000));
+  }
   mountQuizPanels();
   syncQuestionAIButtons();
   $('quiz-toolbox').querySelector('.study-ai-account select')?.dispatchEvent(new Event('refresh-ai-profiles'));
@@ -493,6 +505,7 @@ function showPage(page, program = '') {
   if (homeCacheOwner && !$('page-' + page)?.matches('.page:not(.hidden)')) playInterfaceSound('navigation');
   if (!['resources', 'reader', 'course'].includes(page)) sessionStorage.setItem('osek-page', page);
   if (page !== 'reader') {
+    closeCustomSelectMenus();
     if (quizSession) parkQuiz(); else parkDraft();
     clearQuizTimer();
     pendingQuizFocus = null;
@@ -1119,6 +1132,58 @@ async function renderReader(verifiedReader=null) {
   } finally {release();}
 }
 
+function decorateLiteratureList(content, title) {
+  if (!/список\s+литературы|литература/i.test(title || '')) return;
+  const blocks = [...content.querySelectorAll(':scope > .resource-block')];
+  if (blocks.length !== 1) return;
+  const panel = blocks[0];
+  const paragraphs = [...panel.querySelectorAll('p')].filter(p => p.textContent.trim());
+  const numbered = [];
+  let updatedText = '';
+  for (const p of paragraphs) {
+    const text = p.textContent.replace(/\s+/g, ' ').trim();
+    if (/^последнее\s+изменение\s*:/i.test(text)) {
+      updatedText = text;
+      continue;
+    }
+    const match = text.match(/^(\d+)\.\s+(.+)$/);
+    if (!match) return;
+    numbered.push({num: match[1], p});
+  }
+  if (!numbered.length) return;
+  const list = element('div', 'literature-list');
+  for (const {num, p} of numbered) {
+    const card = element('article', 'panel literature-card');
+    const badge = element('span', 'literature-num', num);
+    const body = element('div', 'literature-body');
+    const links = [...p.querySelectorAll('a')];
+    const clone = p.cloneNode(true);
+    clone.querySelectorAll('a').forEach(a => a.remove());
+    let desc = clone.textContent.replace(/\s+/g, ' ').trim().replace(/^\d+\.\s+/, '');
+    desc = desc.replace(/\s*[—–-]\s*URL\s*:\s*/gi, ' ').replace(/\s{2,}/g, ' ').trim();
+    body.append(element('p', 'literature-text', desc));
+    if (links.length) {
+      const actions = element('div', 'literature-actions');
+      for (const link of links) {
+        const hrefText = link.textContent.trim();
+        let label = 'Открыть источник ↗';
+        if (/lanbook\.com/i.test(hrefText)) label = 'Открыть в ЭБС Лань ↗';
+        else if (/urait\.ru/i.test(hrefText)) label = 'Открыть в Юрайт ↗';
+        else if (/znanium/i.test(hrefText)) label = 'Открыть в Znanium ↗';
+        else if (/iprbookshop|iprsmart/i.test(hrefText)) label = 'Открыть в IPR SMART ↗';
+        link.className = 'ghost literature-link';
+        link.textContent = label;
+        actions.append(link);
+      }
+      body.append(actions);
+    }
+    card.append(badge, body);
+    list.append(card);
+  }
+  panel.replaceWith(list);
+  if (updatedText) list.after(element('p', 'muted literature-updated', updatedText));
+}
+
 function paintReader(data, reading) {
   const content = $('reader-content');
   content.replaceChildren();
@@ -1186,6 +1251,7 @@ function paintReader(data, reading) {
       }
       else if (!withoutPdf.length) pdfs.forEach(url => inline.add(url));
       if (!lessonUrl) appendBlocks(content, inline.size ? withoutReferencePdfLinks(data.blocks, inline) : data.blocks);
+      if (!lessonUrl && !inline.size && !data.forms?.length) decorateLiteratureList(content, data.title || reading.title);
       for (const url of inline) {
         const preview = element('div', 'study-summary');
         content.append(preview);
@@ -1380,7 +1446,8 @@ function addStudyButton(parent, title, request, apply, isQuestion = false) {
   status.setAttribute('role', 'status');
   button.onclick = async () => {
     if (!activeReadings().some(activeReading) && forbidNewWork()) return;
-    const report = message => { status.textContent = message; };
+    const account = accountVersion;
+    const report = message => { if (account === accountVersion) status.textContent = message; };
     if (isQuestion) {
       if (submittingWork || questionAIPending || button.dataset.ready === 'true') return;
       questionAIPending = true;
@@ -1394,12 +1461,15 @@ function addStudyButton(parent, title, request, apply, isQuestion = false) {
       const result = await (isQuestion
         ? withElapsedTime(report, 'Gemini готовит ответ', () => request(report))
         : request(report));
+      if (account !== accountVersion) return;
       if (!result.ok) throw Error(result.error);
       apply(result.data);
       status.textContent = result.notice || (result.cached ? 'Сохранённая рекомендация ИИ' : 'Рекомендация ИИ');
     } catch (error) {
-      if (account === accountVersion) playInterfaceSound('error');
-      status.textContent = error.message;
+      if (account === accountVersion) {
+        playInterfaceSound('error');
+        status.textContent = error.message;
+      }
     } finally {
       if (isQuestion) {
         questionAIPending = false;
@@ -1416,22 +1486,21 @@ function addStudyButton(parent, title, request, apply, isQuestion = false) {
 }
 
 function makeActivityWidget(widget) {
-  const label = element('label', 'activity-field');
-  const input = element(['select', 'textarea'].includes(widget.kind) ? widget.kind : 'input');
-  if (input.tagName === 'INPUT') input.type = widget.kind;
-  input.name = widget.name;
-  input.autocomplete = 'off';
-  for (const option of widget.options) {
-    const node = element('option', '', option.label);
-    node.value = option.value;
-    input.append(node);
-  }
-  input.value = widget.value;
   if (widget.kind === 'select') {
-    label.classList.add('activity-select-field');
+    const field = element('div', 'activity-field activity-select-field');
+    const input = element('select');
+    input.name = widget.name;
+    input.autocomplete = 'off';
     input.classList.add('custom-select-native');
     input.tabIndex = -1;
     input.setAttribute('aria-hidden', 'true');
+    for (const option of widget.options) {
+      const node = element('option', '', option.label);
+      node.value = option.value;
+      input.append(node);
+    }
+    input.value = widget.value;
+    const caption = element('span', 'activity-select-label', widget.label);
     const wrap = element('div', 'custom-select');
     const trigger = element('button', 'custom-select-trigger');
     trigger.type = 'button';
@@ -1453,10 +1522,6 @@ function makeActivityWidget(widget) {
         btn.classList.toggle('is-selected', btn.dataset.optionValue === String(input.value));
       }
     };
-    const closeMenu = () => {
-      menu.classList.add('hidden');
-      trigger.setAttribute('aria-expanded', 'false');
-    };
     for (const option of widget.options) {
       const item = element('button', 'custom-select-option');
       item.type = 'button';
@@ -1468,29 +1533,58 @@ function makeActivityWidget(widget) {
       item.onclick = () => {
         input.value = option.value;
         syncTrigger();
-        closeMenu();
+        closeCustomSelectMenus();
         input.dispatchEvent(new Event('input', {bubbles: true}));
         input.dispatchEvent(new Event('change', {bubbles: true}));
+        trigger.focus();
       };
       optionButtons.push(item);
       menu.append(item);
     }
+    caption.onclick = event => {
+      event.stopPropagation();
+      if (!trigger.disabled) trigger.click();
+    };
     trigger.onclick = event => {
       event.preventDefault();
       event.stopPropagation();
+      if (trigger.disabled) return;
       const willOpen = menu.classList.contains('hidden');
-      document.querySelectorAll('.custom-select-menu:not(.hidden)').forEach(other => {
-        other.classList.add('hidden');
-        other.previousElementSibling?.setAttribute('aria-expanded', 'false');
-      });
-      menu.classList.toggle('hidden', !willOpen);
-      trigger.setAttribute('aria-expanded', String(willOpen));
+      closeCustomSelectMenus(menu);
+      if (willOpen) {
+        const scroller = trigger.closest('main.content') || document.documentElement;
+        const scrollerRect = scroller.getBoundingClientRect();
+        const triggerRect = trigger.getBoundingClientRect();
+        const spaceBelow = scrollerRect.bottom - triggerRect.bottom;
+        const spaceAbove = triggerRect.top - scrollerRect.top;
+        const openUp = spaceBelow < 230 && spaceAbove > spaceBelow;
+        menu.classList.toggle('open-up', openUp);
+        const avail = Math.floor((openUp ? spaceAbove : spaceBelow) - 14);
+        menu.style.maxHeight = Math.max(120, Math.min(240, avail)) + 'px';
+        menu.classList.remove('hidden');
+        wrap.classList.add('is-open');
+        field.classList.add('is-open');
+        trigger.setAttribute('aria-expanded', 'true');
+      } else {
+        closeCustomSelectMenus();
+      }
     };
     syncTrigger();
     wrap.append(trigger, menu);
-    label.append(element('span', 'activity-select-label', widget.label), input, wrap);
-    return label;
+    field.append(caption, input, wrap);
+    return field;
   }
+  const label = element('label', 'activity-field');
+  const input = element(['select', 'textarea'].includes(widget.kind) ? widget.kind : 'input');
+  if (input.tagName === 'INPUT') input.type = widget.kind;
+  input.name = widget.name;
+  input.autocomplete = 'off';
+  for (const option of widget.options) {
+    const node = element('option', '', option.label);
+    node.value = option.value;
+    input.append(node);
+  }
+  input.value = widget.value;
   if (widget.kind === 'radio' || widget.kind === 'checkbox') {
     input.checked = widget.checked;
     if (isClearChoice(widget)) label.classList.add('clear-choice');
@@ -1837,6 +1931,7 @@ function prepareQuiz(form, controls, data = null, reading = null) {
     }
     const values = Object.fromEntries(new FormData(form));
     const version = readerVersion;
+    closeCustomSelectMenus();
     submittingWork = true;
     activityRequests += 1;
     if (reading) reading.pendingTransfer = true;
@@ -1930,9 +2025,14 @@ function prepareQuiz(form, controls, data = null, reading = null) {
       if (answered) count++;
       const button = buttons[i];
       if (!button) return;
-      const differs = answered && card.querySelector('.study-ai-suggested') &&
-        [...card.querySelectorAll('.activity-choice:not(.activity-flag,.clear-choice)')].some(choice =>
-          choice.querySelector('input').checked !== choice.classList.contains('study-ai-suggested'));
+      const choiceDiffers = [...card.querySelectorAll('.activity-choice:not(.activity-flag,.clear-choice)')].some(choice =>
+        choice.querySelector('input').checked !== choice.classList.contains('study-ai-suggested'));
+      const selectDiffers = [...card.querySelectorAll('.activity-select-field')].some(field => {
+        if (!field.querySelector('.custom-select-option.study-ai-suggested')) return false;
+        const selected = field.querySelector('.custom-select-option.is-selected');
+        return Boolean(selected && !selected.classList.contains('study-ai-suggested'));
+      });
+      const differs = answered && Boolean(card.querySelector('.study-ai-suggested')) && (choiceDiffers || selectDiffers);
       button.classList.toggle('answered', answered && !differs);
       button.classList.toggle('differs', Boolean(differs));
       button.classList.toggle('flagged', marked);
@@ -1954,6 +2054,7 @@ function prepareQuiz(form, controls, data = null, reading = null) {
   }
   function select(index, focus = true) {
     if (controls.disabled || !cards[index]) return;
+    closeCustomSelectMenus();
     current = index;
     cards.forEach((card, i) => card.classList.toggle('hidden', i !== index));
     previous.disabled = !index;
@@ -2387,6 +2488,7 @@ function renderActivityForm(data, reading) {
     const isQuiz = quizSession === reading || new URL(reading.url).pathname.startsWith('/mod/quiz/');
     submittingWork=true;if(isQuiz) syncQuestionAIButtons();
     cancelPendingDraft();
+    closeCustomSelectMenus();
     activityRequests += 1; reading.pendingTransfer=true;
     controls.disabled = true;
     status.textContent = files.length ? 'Загружаю файл и сохраняю ответ…' : 'Отправляю данные в СДО…';
@@ -5113,8 +5215,32 @@ quickKey.onsubmit = async event => {
 async function loadAISettings() {
   const config = await window.pywebview.api.study_ai_settings();
   paintAIProfiles($('ai-saved-profiles'), config.profiles, config.active);
+  paintAIKeyLimits($('ai-key-limits'), config.profiles, config.active);
   $('ai-clear').disabled = !config.active;
   $('ai-clear-all').disabled = !config.profiles.length;
+}
+function paintAIKeyLimits(container, profiles, active) {
+  if (!container) return;
+  container.replaceChildren();
+  if (!profiles.length) {
+    container.classList.add('hidden');
+    return;
+  }
+  container.classList.remove('hidden');
+  for (const profile of profiles) {
+    const info = profile.limits || {today: 0, minute: 0, status: 'ok', label: 'Доступен'};
+    const row = element('div', 'ai-limit-row' + (profile.id === active ? ' is-active' : ''));
+    const head = element('div', 'ai-limit-head');
+    head.append(element('strong', '', profile.name + (profile.id === active ? ' · активный' : '')));
+    const badge = element('span', 'ai-limit-badge', info.label || 'Доступен');
+    badge.dataset.status = info.status || 'ok';
+    head.append(badge);
+    const meta = element('small', 'muted', `Сегодня: ${info.today || 0} запр. · За минуту: ${info.minute || 0}`);
+    row.append(head, meta);
+    container.append(row);
+  }
+  container.append(element('small', 'muted ai-limit-note',
+    'Учёт запросов ведётся локально в ОСЭК (Google API не отдаёт точный остаток квоты). Дневной лимит сбрасывается в 00:00 PT (~10–11:00 МСК).'));
 }
 function paintAIProfiles(select, profiles, active) {
   const placeholder = element('option', '', profiles.length ? 'Выберите подключение' : 'Нет сохранённых ключей');

@@ -6,7 +6,7 @@ import time
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlparse, urlunparse
 
 from bs4 import BeautifulSoup
 from bs4.element import NavigableString
@@ -1219,10 +1219,26 @@ class StudentSections:
                     except (ValueError, UnicodeError):
                         pass
             response = self.client._authenticated_response(url, headers={"Cache-Control": "no-cache, no-store"})
-            if getattr(response, "headers", {}).get("Content-Type", "").split(";", 1)[0].lower() == "application/pdf":
-                return {"title": "", "blocks": [{"tag": "a", "attrs": {"href": safe_url(response.url)},
-                                                 "children": ["PDF"], "embeddedPdf": safe_url(response.url)}],
+            content_type = getattr(response, "headers", {}).get("Content-Type", "").split(";", 1)[0].strip().lower()
+            if content_type == "application/pdf":
+                pdf_target = safe_url(response.url)
+                if not urlparse(pdf_target).path.lower().endswith(".pdf"):
+                    pdf_target = url
+                return {"title": "", "blocks": [{"tag": "a", "attrs": {"href": pdf_target},
+                                                 "children": ["PDF"], "embeddedPdf": pdf_target}],
                         "forms": [], "url": url}
+            if content_type.startswith("image/"):
+                img_target = safe_url(response.url)
+                filename = unquote(urlparse(img_target).path.rsplit("/", 1)[-1]) or "Изображение"
+                return {"title": "", "blocks": [{"tag": "img", "attrs": {"src": img_target, "alt": filename}, "children": []}],
+                        "forms": [], "url": url}
+            if content_type and content_type not in {"text/html", "application/xhtml+xml", "text/plain"}:
+                file_target = safe_url(response.url)
+                filename = unquote(urlparse(file_target).path.rsplit("/", 1)[-1]) or "Файл"
+                return {"title": "", "blocks": [
+                    {"tag": "p", "attrs": {}, "children": [f"Этот материал СДО является файлом ({filename}). Откройте его через браузер на сайте СДО."]},
+                    {"tag": "a", "attrs": {"href": file_target}, "children": [filename]},
+                ], "forms": [], "url": url}
             soup = BeautifulSoup(response.text, "html.parser")
             if urlparse(response.url).path == "/message/index.php":
                 return {"blocks": [], "contact": self.student_contact(response.url)}

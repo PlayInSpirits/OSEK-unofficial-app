@@ -181,6 +181,15 @@ class SDOClient:
     def _logged_in(html: str) -> bool:
         return "logout.php" in html
 
+    @classmethod
+    def _is_authenticated_response(cls, response) -> bool:
+        if urlparse(response.url).path == "/login/index.php":
+            return False
+        content_type = getattr(response, "headers", {}).get("Content-Type", "").split(";", 1)[0].strip().lower()
+        if content_type and content_type not in {"text/html", "application/xhtml+xml"}:
+            return True
+        return cls._logged_in(response.text)
+
     def login(self, username: str, password: str):
         username = username.strip()
         if not username or not password:
@@ -210,14 +219,14 @@ class SDOClient:
             if not self.username or not self._password:
                 raise
         else:
-            if urlparse(response.url).path != "/login/index.php" and self._logged_in(response.text):
+            if self._is_authenticated_response(response):
                 return response
             response.close()
             if not self.username or not self._password:
                 raise SDOError("Нужно войти в СДО")
         self.login(self.username, self._password)
         response = self._request("GET", path, headers=headers)
-        if urlparse(response.url).path == "/login/index.php" or not self._logged_in(response.text):
+        if not self._is_authenticated_response(response):
             response.close()
             raise SDOError("Сессия СДО истекла")
         return response
