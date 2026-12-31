@@ -378,7 +378,10 @@ class StudyAI:
             files = materials if isinstance(materials, list) else [materials] if materials is not None else []
             from .platforms.assignment_doc import PROMPT, TABLE_PROMPT, needs_tables
 
-            prompt = TABLE_PROMPT if needs_tables(context.get("assignment", "")) else PROMPT
+            has_table_hint = needs_tables(context.get("assignment", "")) or any(
+                isinstance(item, str) and needs_tables(item) for item in files
+            ) or any(isinstance(item, (bytes, bytearray)) for item in files)
+            prompt = TABLE_PROMPT if has_table_hint else PROMPT
             return json.loads(call(prompt, json.dumps(context, ensure_ascii=False), 9500,
                                    attachments=[("material", context["topic"], files)] if files else None))
         if kind == "pdf_topics":

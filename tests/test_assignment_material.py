@@ -260,6 +260,41 @@ class MaterialsTest(unittest.TestCase):
         self.assertTrue(requires_tables("Заполните таблицу сравнения"))
         self.assertTrue(requires_tables("Оформите ответ в виде таблицы"))
 
+    def test_assignment_instructions_captures_table_task_in_div(self):
+        from sdo_reborn.assignment_material import assignment_instructions
+        from sdo_reborn.platforms.assignment_doc import requires_tables
+        page = (
+            '<div id="region-main"><div role="main">'
+            '<div><strong>Задание 1.</strong> Заполните таблицу «Сравнение»'
+            '<table><tr><th>Колонка 1</th><th>Колонка 2</th></tr></table></div>'
+            '<p>Задание 2. Дайте определения.</p>'
+            '<p>Состояние ответа: не отправлено</p>'
+            '</div></div>'
+        )
+        text = assignment_instructions(BeautifulSoup(page, "html.parser"), TASK)
+        self.assertIn("Задание 1. Заполните таблицу", text)
+        self.assertIn("Колонка 1", text)
+        self.assertIn("Задание 2. Дайте определения.", text)
+        self.assertNotIn("Состояние ответа", text)
+        self.assertTrue(requires_tables(text))
+
+    def test_assignment_instructions_matches_latin_homoglyph_heading(self):
+        from sdo_reborn.assignment_material import assignment_instructions
+        from sdo_reborn.platforms.assignment_doc import needs_tables, requires_tables
+        page = (
+            '<div id="region-main"><div role="main">'
+            '<p><span><strong>Зaдание 1.</strong>&nbsp;</span>Заполните таблицу «Политика»</p>'
+            '<table><tr><td>Колонка A</td><td>Колонка B</td></tr></table>'
+            '<p><strong>Задание 2.</strong> Дайте определения.</p>'
+            '</div></div>'
+        )
+        text = assignment_instructions(BeautifulSoup(page, "html.parser"), TASK)
+        self.assertIn("Зaдание 1.", text)
+        self.assertIn("Заполните таблицу", text)
+        self.assertIn("Колонка A", text)
+        self.assertTrue(needs_tables(text))
+        self.assertTrue(requires_tables(text))
+
     def test_incidental_table_and_prose_task_number_accepted(self):
         with patch.object(app.subprocess, "Popen"):
             result = app.Bridge.study_assignment_doc(

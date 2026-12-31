@@ -824,7 +824,8 @@ class Bridge:
                 raise AIError("Не удалось связаться с Gemini. Проверьте интернет и попробуйте ещё раз.")
             if getattr(self, "_draft_gen", 0) != draft_gen:
                 return {"ok": True, "saved": False, "cancelled": True}
-            numbered = set(re.findall(r"(?im)(?:^|\n)\s*задание\s*№?\s*(\d+)\s*[.):—-]", instructions))
+            normalized_instructions = instructions.translate(str.maketrans("aceopxykmtbhACEOPXYKMTBH", "асеорхукмтвнАСЕОРХУКМТВН"))
+            numbered = set(re.findall(r"(?im)(?:^|\n)\s*задание\s*№?\s*(\d+)\s*[.):—-]", normalized_instructions))
             wants_tables = requires_tables(instructions)
             valid_tasks = isinstance(tasks, list) and 1 <= len(tasks) <= 30 and (
                 len(numbered) < 2 or len(tasks) >= len(numbered))

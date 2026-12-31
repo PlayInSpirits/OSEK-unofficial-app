@@ -76,19 +76,51 @@ def assignment_instructions(soup, url):
         anchor.unwrap()
     lines = []
     active = False
-    for node in body.select("h2, h3, h4, p, li, table"):
-        if node.find_parent(["p", "li", "table"]):
-            continue
-        text = plain_node(project_content(node, url)).strip()
-        if re.search(r"состояние ответа|статус ответа|комментари[ий]|последнее изменение|отзыв преподавателя|"
-                     r"ответ на задание|попытк[аи]|submission status|grading status|feedback|предыдущий ответ", text, re.I):
-            break
-        if re.match(r"^(?:(?:задани[ея]|упражнени[ея]|вопрос|условие|exercise|assignment|task|question)\b"
-                    r"|(?:заполните|напишите|составьте|выполните|выберите|опишите|переведите|решите|ответьте|прочитайте|"
-                    r"choose|translate|complete|write|read|fill|answer|match|select|describe)\b)", text, re.I):
+    stopped = False
+    block_tags = {"h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "table", "div", "section", "ul", "ol"}
+    homoglyphs = str.maketrans("aceopxykmtbhACEOPXYKMTBH", "асеорхукмтвнАСЕОРХУКМТВН")
+    stop_pattern = re.compile(
+        r"состояние ответа|статус ответа|комментари[ий]|последнее изменение|отзыв преподавателя|"
+        r"ответ на задание|попытк[аи]|submission status|grading status|feedback|предыдущий ответ", re.I)
+    start_pattern = re.compile(
+        r"^(?:(?:задани[ея]|упражнени[ея]|вопрос|условие|exercise|assignment|task|question)\b"
+        r"|(?:заполните|напишите|составьте|выполните|выберите|опишите|переведите|решите|ответьте|прочитайте|"
+        r"choose|translate|complete|write|read|fill|answer|match|select|describe)\b)", re.I)
+
+    def push(text):
+        nonlocal active, stopped
+        text = text.strip()
+        if stopped or not text:
+            return
+        normalized = text.translate(homoglyphs)
+        if stop_pattern.search(text) or stop_pattern.search(normalized):
+            stopped = True
+            return
+        if start_pattern.match(text) or start_pattern.match(normalized):
             active = True
-        if active and text:
+        if active:
             lines.append(text)
+
+    def walk(container):
+        inline = []
+        for child in container.children:
+            if stopped:
+                return
+            name = getattr(child, "name", None)
+            if name in block_tags:
+                if inline:
+                    push("".join(inline))
+                    inline = []
+                if name in {"h2", "h3", "h4", "p", "li", "table"}:
+                    push(plain_node(project_content(child, url)))
+                else:
+                    walk(child)
+            else:
+                inline.append(plain_node(project_content(child, url)))
+        if inline:
+            push("".join(inline))
+
+    walk(body)
     return "\n".join(lines)
 
 

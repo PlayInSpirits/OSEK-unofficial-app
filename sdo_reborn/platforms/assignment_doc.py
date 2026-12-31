@@ -31,14 +31,19 @@ PROMPT = (
     "Иностранные сайты не указывай."
 )
 
+_CYRILLIC_HOMOGLYPHS = str.maketrans("aceopxykmtbhACEOPXYKMTBH", "асеорхукмтвнАСЕОРХУКМТВН")
+
+
 def needs_tables(instructions):
-    return bool(re.search(r"\bтаблиц[а-яё]*\b", instructions, re.IGNORECASE))
+    normalized = instructions.translate(_CYRILLIC_HOMOGLYPHS)
+    return bool(re.search(r"\bтаблиц[а-яё]*\b", normalized, re.IGNORECASE))
 
 
 def requires_tables(instructions):
+    normalized = instructions.translate(_CYRILLIC_HOMOGLYPHS)
     return bool(re.search(
-        r"(?:(?:заполн\w*|состав\w*|оформ\w*|постро\w*|нарису\w*|внесит\w*|представ\w*)\s+(?:\S+\s+){0,3}таблиц[а-яё]*|в\s+виде\s+таблиц[а-яё]*)",
-        instructions, re.IGNORECASE,
+        r"(?:(?:заполн\w*|состав\w*|оформ\w*|постро\w*|нарису\w*|внесит\w*|представ\w*)\s+(?:\S+\s+){0,6}таблиц[а-яё]*|в\s+виде\s+таблиц[а-яё]*)",
+        normalized, re.IGNORECASE,
     ))
 
 
@@ -121,7 +126,7 @@ def _table_xml(table):
                    '<w:tblBorders><w:top w:val="single" w:sz="4"/><w:left w:val="single" w:sz="4"/>'
                    '<w:bottom w:val="single" w:sz="4"/><w:right w:val="single" w:sz="4"/>'
                    '<w:insideH w:val="single" w:sz="4"/><w:insideV w:val="single" w:sz="4"/></w:tblBorders>'
-                   f'<w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid>{grid}</w:tblGrid><w:tr><w:trPr><w:tblHeader/></w:trPr>{"".join(cell(v, w, True) for v, w in zip(headers, widths))}</w:tr>')
+                   f'<w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid>{grid}</w:tblGrid><w:tr>{"".join(cell(v, w, True) for v, w in zip(headers, widths))}</w:tr>')
     content.extend(f'<w:tr>{"".join(cell(v, w) for v, w in zip(row, widths))}</w:tr>' for row in rows)
     content.append('</w:tbl>')
     return "".join(content)

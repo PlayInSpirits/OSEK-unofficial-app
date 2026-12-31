@@ -316,6 +316,7 @@ class LinuxRegressions(unittest.TestCase):
         with ZipFile(io.BytesIO(draft)) as archive:
             xml = archive.read("word/document.xml").decode()
         self.assertIn("<w:tbl>", xml)
+        self.assertNotIn("<w:tblHeader", xml)
         self.assertEqual(xml.count("<w:gridCol"), 6)
         self.assertIn("Результаты", xml)
         self.assertIn("Примечание", xml)
