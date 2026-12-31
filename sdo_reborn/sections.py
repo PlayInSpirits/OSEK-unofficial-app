@@ -44,7 +44,7 @@ IGNORED_TAGS = {
     "script", "style", "template", "noscript", "form", "input", "button",
     "iframe", "object", "embed", "svg", "select", "textarea",
 }
-MEDIA_HOSTS = {"sdo.i-spo.ru", "media2.sdo.support"}
+MEDIA_HOSTS = {"sdo.i-spo.ru", "media2.sdo.support", LIBRARY_HOST}
 SCHEDULE_STYLES = {"backwhite", "backgray"}
 INLINE_IMAGE = re.compile(r"data:image/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=\r\n]+")
 
