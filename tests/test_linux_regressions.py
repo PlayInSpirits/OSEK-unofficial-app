@@ -671,3 +671,37 @@ class AssignmentFormatTests(unittest.TestCase):
         self.assertFalse(result.get("saved"))
         self.assertTrue(result.get("cancelled"))
         bridge.window.create_file_dialog.assert_not_called()
+
+
+class MultianswerClozeTests(unittest.TestCase):
+    def test_multianswer_without_qtext_extracts_formulation_and_cleans_labels(self):
+        from sdo_reborn.activity_forms import ActivityForms
+        from sdo_reborn.sections import project_content
+
+        html = """<main id="region-main"><form id="responseform" method="post" action="https://sdo.i-spo.ru/mod/quiz/processattempt.php?cmid=42">
+        <input type="hidden" name="attempt" value="100"/>
+        <input type="hidden" name="sesskey" value="abc"/>
+        <div id="question-100-3" class="que multianswer deferredfeedback notyetanswered">
+          <div class="content"><div class="formulation clearfix">
+            <h4 class="accesshide">Текст вопроса</h4>
+            <p>Первый термин: <span class="subquestion"><label class="accesshide" for="q1">Ответ {$a} Вопрос 3</label><input id="q1" type="text" name="q100:3_sub1_answer" value=""/></span>,
+            второй: <span class="subquestion"><label class="accesshide" for="q2">Ответ {$a} Вопрос 3</label><input id="q2" type="text" name="q100:3_sub2_answer" value=""/></span>.</p>
+          </div></div>
+        </div>
+        <button type="submit" name="next" value="1">Закончить попытку...</button>
+        </form></main>"""
+        soup = BeautifulSoup(html, "html.parser")
+        forms = ActivityForms(MagicMock()).describe(
+            soup,
+            "https://sdo.i-spo.ru/mod/quiz/attempt.php?attempt=100&cmid=42&page=2",
+            project_content,
+        )
+        self.assertEqual(len(forms), 1)
+        group = forms[0]["groups"][0]
+        self.assertEqual([w["label"] for w in group["widgets"]], ["Пропуск 1", "Пропуск 2"])
+        text = json.dumps(group["content"], ensure_ascii=False)
+        self.assertIn("Первый термин:", text)
+        self.assertIn("[Пропуск 1]", text)
+        self.assertIn("[Пропуск 2]", text)
+        self.assertNotIn("{$a}", text)
+        self.assertNotIn("Текст вопроса", text)

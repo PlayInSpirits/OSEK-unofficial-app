@@ -170,7 +170,9 @@ class ActivityForms:
                         continue
                     name = node["name"]
                     label, labels = answer_label(node, form)
-                    if is_gap and (label == "Ответ" or re.fullmatch(r"(?:blank|пропуск)\s*\d+(?:\s+(?:вопрос|question)\s*\d+)?", label, re.IGNORECASE)):
+                    if re.search(r"\{\$a\}", label) or (
+                        is_gap and (label == "Ответ" or re.fullmatch(r"(?:blank|пропуск)\s*\d+(?:\s+(?:вопрос|question)\s*\d+)?", label, re.IGNORECASE))
+                    ):
                         gap_index += 1
                         label = f"Пропуск {gap_index}"
                     options = [{"value": opt.get("value", ""), "label": opt.get_text(" ", strip=True)} for opt in node.select("option:not([disabled])")]
@@ -194,6 +196,24 @@ class ActivityForms:
                     else:
                         allowed[name] = None
                 question = area.select_one(".qtext") if questions else None
+                if questions and question is None:
+                    formulation = area.select_one(".formulation")
+                    if formulation is not None:
+                        clone = BeautifulSoup(str(formulation), "html.parser").select_one(".formulation")
+                        if clone is not None:
+                            for hidden_node in clone.select(".accesshide, .sr-only, .clearer"):
+                                hidden_node.decompose()
+                            marker_index = 0
+                            for control in clone.select("input[name],textarea[name],select[name]"):
+                                ckind = control.get("type", "text") if control.name == "input" else control.name
+                                if ckind == "hidden":
+                                    control.decompose()
+                                    continue
+                                if ckind not in {"text", "password", "number", "checkbox", "radio", "textarea", "select"}:
+                                    continue
+                                marker_index += 1
+                                control.replace_with(f" [Пропуск {marker_index}] ")
+                            question = clone
                 groups.append({"content": project(question, url) if question else "", "widgets": widgets, "question": bool(questions)})
             token = uuid4().hex
             self.pending[token] = (url, action, hidden, upload, allowed, buttons)
