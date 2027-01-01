@@ -2187,6 +2187,14 @@ body[data-theme=pearl] .release-notice::backdrop {background:rgb(47 43 35 / 33%)
 .course-plan-filters select { appearance:auto; min-width:min(12rem,100%); }
 .plan-course-group article.plan-course-closed .course-mark.course-mark-completed { color:#72c49b; background:rgba(48,146,101,.15); opacity:1; }
 body[data-theme=pearl] .plan-course-group article.plan-course-closed .course-mark.course-mark-completed { color:#2b654b; }
+body[data-theme] .app .course-card.course-card-completed,
+.course-card.course-card-completed {
+  border-color: color-mix(in srgb, #44b278 72%, var(--desk-border));
+  box-shadow: 0 0 0 1px color-mix(in srgb, #44b278 24%, transparent);
+}
+body[data-theme=pearl] .app .course-card.course-card-completed {
+  border-color: #2f855a;
+}
 
 .course-plan-filters label { position:relative; }
 .course-plan-filters label::after { content:''; pointer-events:none; position:absolute; inset-inline-end:14px; bottom:16px; width:6px; height:6px; border:solid currentColor; border-width:0 1.8px 1.8px 0; transform:rotate(45deg); }

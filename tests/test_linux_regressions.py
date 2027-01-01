@@ -565,7 +565,8 @@ class CourseProgressTests(unittest.TestCase):
             },
         ]
         # Required: Тема 1.1 (True, prerequisite) + Задание 1 (False, prerequisite & assessment)
-        self.assertEqual(calculate_course_progress(items), {"completed": 1, "total": 2})
+        # + Итоговое тестирование (False, locked required assessment)
+        self.assertEqual(calculate_course_progress(items), {"completed": 1, "total": 3})
 
     def test_progress_excludes_optional_when_no_prerequisites_exist(self):
         from sdo_reborn.client import calculate_course_progress

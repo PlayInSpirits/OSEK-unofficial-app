@@ -630,23 +630,28 @@ def calculate_course_progress(items: list[dict]) -> dict:
             current_section = str(item.get("title") or "")
             continue
         completed = item.get("completed")
-        if completed is None:
+        is_locked = item.get("locked") is True
+        if completed is None and not is_locked:
             continue
         title = str(item.get("title") or "").strip()
         norm_title = _norm_topic_title(title)
         kind = str(item.get("kind") or "").casefold()
         is_prereq = bool(norm_title and norm_title in required_titles)
-        if is_prereq:
-            tracked.append(bool(completed))
-            continue
         is_optional = (
             item.get("optional") is True
             or bool(_OPTIONAL_TITLE_RE.search(title))
             or bool(_OPTIONAL_TITLE_RE.search(current_section))
         )
+        is_assessment = kind in _REQUIRED_KINDS or bool(_REQUIRED_ASSESSMENT_RE.search(title))
+        if is_locked:
+            if not is_optional and (is_assessment or is_prereq):
+                tracked.append(False)
+            continue
+        if is_prereq:
+            tracked.append(bool(completed))
+            continue
         if is_optional:
             continue
-        is_assessment = kind in _REQUIRED_KINDS or bool(_REQUIRED_ASSESSMENT_RE.search(title))
         if has_prereq_metadata and not is_assessment:
             continue
         tracked.append(bool(completed))

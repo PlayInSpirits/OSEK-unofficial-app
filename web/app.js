@@ -3495,6 +3495,7 @@ function courseGroups(parent, program, rows) {
       const saved=!live && canCheckSavedTarget(item,'course') && !['locked','empty'].includes(lastState);
       const open=live || saved;
       const card = element(open ? 'button' : 'article', open ? 'course-card' : 'course-card plan-course-closed');
+      if (item.status === 'completed') card.classList.add('course-card-completed');
       const grade = item.grade || statusLabel(item);
       const detail = ['debt','overdue'].includes(item.status) && grade !== statusLabel(item) ? statusLabel(item) + ': ' + grade : grade;
       card.append(element('div',item.status === 'completed' ? 'course-mark course-mark-completed' : 'course-mark',open ? '▤' : item.status === 'completed' ? '✓' : '▤'), element('strong','',item.title),
@@ -3763,12 +3764,28 @@ function placeProgressEntry(entry) {
 }
 
 // Same set for both home cards and their arithmetic mean. A debt outranks a duplicate active entry;
-// a passed archived grade is history, not a current activity measurement. A true measured 100% remains.
+// completed courses from the current semester remain as 100% entries at the bottom and count toward the mean.
+function currentSemesters(items) {
+  const sems = new Set();
+  for (const row of items || []) {
+    if (!row || row.student_card || row.start_program) continue;
+    const meta = planMeta.get(String(row.program));
+    if (meta?.selectedSemester) sems.add(String(meta.selectedSemester));
+    if (row.status === 'active' && row.semester) sems.add(String(row.semester));
+  }
+  return sems;
+}
+function isPassedCurrentCourse(item, activeSems) {
+  if (item?.status !== 'completed' || !item?.semester) return false;
+  return activeSems.has(String(item.semester));
+}
 function eligibleProgressRows(items) {
   const all=items || [];
-  const rows=[...disciplineRows(all.filter(r=>!r.savedOnly)),...all.filter(r=>r.savedOnly)].filter(relevantCourse);
+  const activeSems=currentSemesters(all);
+  const rows=[...disciplineRows(all.filter(r=>!r.savedOnly)),...all.filter(r=>r.savedOnly)]
+    .filter(r=>relevantCourse(r) || isPassedCurrentCourse(r,activeSems));
   const key=r=>r.savedOnly ? r.course_id || '' : canOpenPlanItem(r) ? courseKey(r.url).split('?id=')[1] : '';
-  const debts=new Set(rows.filter(r=>r.status!=='active').map(key).filter(Boolean)), seen=new Set();
+  const debts=new Set(rows.filter(r=>!['active','completed'].includes(r.status)).map(key).filter(Boolean)), seen=new Set();
   return rows.filter(r=>{
     const id=key(r); if(!id) return true;
     if(seen.has(id) || r.status==='active' && debts.has(id)) return false;
@@ -3797,6 +3814,7 @@ function seedSavedOverall() {
     if(!rows.length) continue;
     const marks=[];
     for(const row of rows) {
+      if(row.status==='completed') { marks.push(100); continue; }
       const percent=displayedPercent(row.progress); if(percent===null) return;
       marks.push(percent);time=Math.min(time,row.progress.time);
     }
@@ -3821,6 +3839,7 @@ function collectOverall(ids, started) {
     if(rows.length) eligiblePrograms++;
     time=Math.min(time,planTime); expected+=rows.length;
     for(const item of rows) {
+      if(item.status==='completed') { known.push(100);continue; }
       if(item.stale || item.savedOnly) { interrupted=true;continue; }
       if(!canOpenPlanItem(item)) continue;
       const key=courseKey(item.url), cached=progressCache.get(key);
@@ -4099,9 +4118,14 @@ function renderProgress(planItems) {
     heading.append(name, status);
     row.append(heading, bar);
     if (course.status !== 'active') row.append(element('small','muted',
-      [statusLabel(course),semesterLabel(course)].filter(Boolean).join(' · ')));
-    const entry = {url,row,status,bar,debt:course.status !== 'active',dirty:false,done:false,ratio:null};
-    if (course.savedOnly) {
+      [course.status === 'completed' ? (course.grade || statusLabel(course)) : statusLabel(course),semesterLabel(course)].filter(Boolean).join(' · ')));
+    const completedCourse = course.status === 'completed';
+    const entry = {url:completedCourse ? '' : url,row,status,bar,debt:!completedCourse && course.status !== 'active',dirty:false,done:completedCourse,ratio:completedCourse ? 1 : null};
+    if (completedCourse) {
+      paintProgress(entry,{completed:1,total:1});
+      status.title = course.grade ? 'Зачтено · ' + course.grade : 'Зачтено';
+      row.classList.add('progress-row-completed');
+    } else if (course.savedOnly) {
       if (course.savedMeasurement) {
         paintProgress(entry,course.savedMeasurement);
         status.title+=' · сохранено '+new Date(course.savedMeasurement.time).toLocaleString('ru-RU');
@@ -4458,6 +4482,7 @@ function paintCurriculum(list, items,emptyText) {
     if (item.student_card) { list.append(studentCardBanner(item.student_card)); continue; }
     if (item.start_program) { list.append(startProgramButton(item)); continue; }
     const card = element('article', 'course-card curriculum-card');
+    if (item.status === 'completed') card.classList.add('course-card-completed');
     const mark = item.teacher_avatar
       ? teacherPhoto(item.teacher_avatar, 'course-mark teacher-avatar')
       : element('div', 'course-mark', '◈');
