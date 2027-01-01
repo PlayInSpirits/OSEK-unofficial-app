@@ -705,3 +705,75 @@ class MultianswerClozeTests(unittest.TestCase):
         self.assertIn("[Пропуск 2]", text)
         self.assertNotIn("{$a}", text)
         self.assertNotIn("Текст вопроса", text)
+
+
+class DdwtosQuestionTests(unittest.TestCase):
+    def test_ddwtos_converts_drag_groups_to_selects_and_submits_choice_index(self):
+        from sdo_reborn.activity_forms import ActivityForms
+        from sdo_reborn.sections import project_content
+
+        html = """<main id="region-main"><form id="responseform" method="post" action="https://sdo.i-spo.ru/mod/quiz/processattempt.php?cmid=55">
+        <input type="hidden" name="attempt" value="200"/>
+        <input type="hidden" name="sesskey" value="tok"/>
+        <div id="question-200-1" class="que ddwtos deferredfeedback notyetanswered">
+          <div class="content"><div class="formulation clearfix">
+            <h4 class="accesshide">Текст вопроса</h4>
+            <div class="qtext">
+              <p>Расположите события по порядку.</p>
+              <p><span class="place1 drop active group1">&nbsp;<span class="accesshide">Blank 1 Вопрос 1</span></span></p>
+              <p><span class="place2 drop active group1">&nbsp;<span class="accesshide">Blank 2 Вопрос 1</span></span></p>
+              <p><span class="place3 drop active group2">&nbsp;<span class="accesshide">Blank 3 Вопрос 1</span></span></p>
+            </div>
+            <div class="answercontainer">
+              <div class="draggrouphomes1">
+                <span class="draghome choice1 group1 dragplaceholder">Событие&nbsp;А</span>
+                <span class="draghome user-select-none choice1 group1 unplaced">Событие&nbsp;А</span>
+                <span class="draghome choice2 group1 dragplaceholder">Событие&nbsp;Б</span>
+                <span class="draghome user-select-none choice2 group1 unplaced">Событие&nbsp;Б</span>
+              </div>
+              <div class="draggrouphomes2">
+                <span class="draghome choice1 group2 dragplaceholder">Итог&nbsp;1</span>
+                <span class="draghome user-select-none choice1 group2 unplaced">Итог&nbsp;1</span>
+              </div>
+            </div>
+            <input type="hidden" class="placeinput place2 group1" name="q200:1_p2" value="0"/>
+            <input type="hidden" class="placeinput place1 group1" name="q200:1_p1" value="0"/>
+            <input type="hidden" class="placeinput place3 group2" name="q200:1_p3" value="1"/>
+          </div></div>
+        </div>
+        <input type="submit" name="next" value="Следующая страница"/>
+        </form></main>"""
+        client = MagicMock()
+        response = MagicMock(url="https://sdo.i-spo.ru/mod/quiz/attempt.php?attempt=200&cmid=55&page=1",
+                             text='<main id="region-main"></main>')
+        client._request.return_value = response
+        handler = ActivityForms(client)
+        forms = handler.describe(
+            BeautifulSoup(html, "html.parser"),
+            "https://sdo.i-spo.ru/mod/quiz/attempt.php?attempt=200&cmid=55",
+            project_content,
+        )
+        self.assertEqual(len(forms), 1)
+        group = forms[0]["groups"][0]
+        widgets = group["widgets"]
+        self.assertEqual([w["label"] for w in widgets], ["Пропуск 1", "Пропуск 2", "Пропуск 3"])
+        self.assertEqual([w["kind"] for w in widgets], ["select", "select", "select"])
+        self.assertEqual(widgets[0]["options"], [
+            {"value": "0", "label": ""},
+            {"value": "1", "label": "Событие А"},
+            {"value": "2", "label": "Событие Б"},
+        ])
+        self.assertEqual(widgets[2]["options"], [
+            {"value": "0", "label": ""},
+            {"value": "1", "label": "Итог 1"},
+        ])
+        self.assertEqual(widgets[2]["value"], "1")
+        text = json.dumps(group["content"], ensure_ascii=False)
+        self.assertIn("[Пропуск 1]", text)
+        self.assertIn("[Пропуск 3]", text)
+        self.assertNotIn("Blank 1", text)
+        handler.submit(forms[0]["token"], 0, {"q200:1_p1": "2", "q200:1_p2": "1", "q200:1_p3": "1"}, [])
+        sent = client._request.call_args.kwargs["data"]
+        self.assertEqual(sent["q200:1_p1"], "2")
+        self.assertEqual(sent["q200:1_p2"], "1")
+        self.assertEqual(sent["q200:1_p3"], "1")

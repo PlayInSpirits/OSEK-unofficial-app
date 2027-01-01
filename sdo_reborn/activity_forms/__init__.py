@@ -18,7 +18,67 @@ from .quiz_pages import ATTEMPT, nav_map, page_info
 UPLOAD_MODULES = {"assign", "assignauto", "assignpractice"}
 FORM_TARGETS = {f"/mod/{module}/view.php" for module in UPLOAD_MODULES}
 FORM_TARGETS.update({"/mod/quiz/startattempt.php", "/mod/quiz/processattempt.php"})
-SUPPORTED_QUESTIONS = {"multichoice", "truefalse", "shortanswer", "numerical", "match", "essay", "description", "gapselect", "multianswer"}
+SUPPORTED_QUESTIONS = {"multichoice", "truefalse", "shortanswer", "numerical", "match", "essay", "description", "gapselect", "multianswer", "ddwtos"}
+
+
+def _ddwtos_class_num(classes, prefix):
+    for cls in classes or ():
+        match = re.fullmatch(rf"{prefix}(\d+)", cls)
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def _extract_ddwtos_widgets(area, allowed):
+    groups = {}
+    for node in area.select(".answercontainer .draghome"):
+        classes = node.get("class", [])
+        if "dragplaceholder" in classes:
+            continue
+        choice = _ddwtos_class_num(classes, "choice")
+        if choice is None:
+            continue
+        group = _ddwtos_class_num(classes, "group") or 1
+        text = " ".join(node.get_text(" ", strip=True).replace("\xa0", " ").split())
+        if text:
+            groups.setdefault(group, {}).setdefault(choice, text)
+    if not groups:
+        return []
+    places = list(enumerate(area.select("input.placeinput[name]")))
+    places.sort(key=lambda item: (
+        _ddwtos_class_num(item[1].get("class", []), "place") or 999999,
+        item[0],
+    ))
+    widgets = []
+    for _, node in places:
+        if node.has_attr("disabled"):
+            continue
+        classes = node.get("class", [])
+        group = _ddwtos_class_num(classes, "group") or 1
+        group_choices = groups.get(group)
+        if not group_choices:
+            continue
+        place_num = _ddwtos_class_num(classes, "place") or (len(widgets) + 1)
+        options = [{"value": "0", "label": ""}] + [
+            {"value": str(choice), "label": label}
+            for choice, label in sorted(group_choices.items())
+        ]
+        valid_values = {opt["value"] for opt in options}
+        raw_value = node.get("value", "0")
+        value = raw_value if raw_value in valid_values else "0"
+        name = node["name"]
+        widgets.append({
+            "name": name,
+            "kind": "select",
+            "label": f"Пропуск {place_num}",
+            "value": value,
+            "checked": False,
+            "options": options,
+            "caption": [],
+            "number": "",
+        })
+        allowed.setdefault(name, set()).update(valid_values)
+    return widgets
 
 
 def upload_extensions(form, upload):
@@ -163,7 +223,11 @@ class ActivityForms:
             for area in questions or [form]:
                 widgets = []
                 gap_index = 0
-                is_gap = bool({"gapselect", "multianswer"}.intersection(area.get("class", [])))
+                area_classes = set(area.get("class", []))
+                is_ddwtos = "ddwtos" in area_classes
+                is_gap = bool({"gapselect", "multianswer"}.intersection(area_classes))
+                if is_ddwtos:
+                    widgets.extend(_extract_ddwtos_widgets(area, allowed))
                 for node in area.select("input[name],textarea[name],select[name]"):
                     kind = node.get("type", "text") if node.name == "input" else node.name
                     if node.has_attr("disabled") or kind not in {"text", "password", "number", "checkbox", "radio", "textarea", "select"}:
@@ -196,6 +260,13 @@ class ActivityForms:
                     else:
                         allowed[name] = None
                 question = area.select_one(".qtext") if questions else None
+                if questions and is_ddwtos and question is not None:
+                    qclone = BeautifulSoup(str(question), "html.parser").select_one(".qtext")
+                    if qclone is not None:
+                        for drop_idx, drop in enumerate(qclone.select(".drop"), 1):
+                            place_num = _ddwtos_class_num(drop.get("class", []), "place") or drop_idx
+                            drop.replace_with(f" [Пропуск {place_num}] ")
+                        question = qclone
                 if questions and question is None:
                     formulation = area.select_one(".formulation")
                     if formulation is not None:

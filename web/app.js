@@ -2168,7 +2168,7 @@ function collectTableImages(node, out = []) {
 
 function otherQuizQuestions(group, startId) {
   const text = targetText(group.content).trim();
-  const qImages = collectNodeImages(group.content).slice(0, 6);
+  const qImages = collectNodeImages(group.content).slice(0, 10);
   const options = group.widgets.filter(quizChoice);
   if (options.length >= 2) {
     return [{id: startId, question: text, multiple: options.every(o => o.kind === 'checkbox'),
@@ -2403,7 +2403,7 @@ function renderActivityForm(data, reading) {
       .map(img => img.getAttribute('src') || '')
       .filter(isQuestionContentImage)
       .filter((src, i, arr) => arr.indexOf(src) === i)
-      .slice(0, 6);
+      .slice(0, 10);
     if (group.question && baseText && choices.length > 1 && choices.every(choice => choice.text)) {
       quizQuestions.push({question: baseText, choices, images: qImages});
     } else if (group.question && baseText && selects.length) {
