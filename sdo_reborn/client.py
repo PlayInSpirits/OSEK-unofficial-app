@@ -568,16 +568,89 @@ class SDOClient:
                     indicator.casefold() in {"выполнено", "done"} for indicator in indicators
                 )
                 grade = info.select_one(".activity-grade, [data-region='activity-grade']") if info else None
-                result.append({
+                desc_node = info.select_one(".activity-description, .description-inner, .availabilityinfo, .activity-availability") if info else None
+                desc_text = desc_node.get_text(" ", strip=True) if desc_node else ""
+                optional = bool(_OPTIONAL_NOTE_RE.search(desc_text))
+                entry = {
                     **({"grade": grade.get_text(" ", strip=True)} if grade else {}),
                     "title": title, "url": url, "kind": urlparse(url).path.split("/")[2],
                     "completion": completion, "completed": completed,
-                })
+                }
+                if optional:
+                    entry["optional"] = True
+                result.append(entry)
         return result
 
     def course_progress(self, course_url: str) -> dict:
-        tracked = [item["completed"] for item in self.topics(course_url) if item.get("completed") is not None]
-        return {"completed": sum(tracked), "total": len(tracked)}
+        return calculate_course_progress(self.topics(course_url))
+
+
+_OPTIONAL_TITLE_RE = re.compile(
+    r"(?:самостоятельн\w*\s+работ|рекоменд(?:уем|ован)\w*|необязательн\w*|по\s+желанию|дополнительн\w*\s+(?:задани|работ|материал))",
+    re.IGNORECASE,
+)
+_OPTIONAL_NOTE_RE = re.compile(
+    r"(?:рекоменд(?:уем|ован)\w*\s+(?:для\s+)?выполнен|необязательн\w*|по\s+желанию)",
+    re.IGNORECASE,
+)
+_REQUIRED_ASSESSMENT_RE = re.compile(
+    r"(?:итогов\w*\s+тест|аттестаци|экзамен|зач[её]т|практическ\w*\s+заняти|задани[ея]\s*\d|тестов\w*\s+вопрос|контрольн\w*\s+работ)",
+    re.IGNORECASE,
+)
+_REQUIRED_KINDS = {"quiz", "assign", "assignpractice", "assignauto"}
+
+
+def _norm_topic_title(text: str) -> str:
+    return " ".join(str(text or "").split()).casefold()
+
+
+def calculate_course_progress(items: list[dict]) -> dict:
+    """Count completed/total only for required course activities.
+
+    Excludes independent work ("Самостоятельная работа") and items marked as
+    recommended/optional unless a restricted activity explicitly lists them in
+    `required_topics`. When prerequisite metadata is present on the page,
+    non-assessment items (topics/pages/videos) count only if listed as a
+    prerequisite of a subsequent activity.
+    """
+    required_titles = {
+        _norm_topic_title(req)
+        for item in items
+        if isinstance(item, dict)
+        for req in (item.get("required_topics") or [])
+        if _norm_topic_title(req)
+    }
+    has_prereq_metadata = bool(required_titles)
+    current_section = ""
+    tracked = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if item.get("kind") == "раздел":
+            current_section = str(item.get("title") or "")
+            continue
+        completed = item.get("completed")
+        if completed is None:
+            continue
+        title = str(item.get("title") or "").strip()
+        norm_title = _norm_topic_title(title)
+        kind = str(item.get("kind") or "").casefold()
+        is_prereq = bool(norm_title and norm_title in required_titles)
+        if is_prereq:
+            tracked.append(bool(completed))
+            continue
+        is_optional = (
+            item.get("optional") is True
+            or bool(_OPTIONAL_TITLE_RE.search(title))
+            or bool(_OPTIONAL_TITLE_RE.search(current_section))
+        )
+        if is_optional:
+            continue
+        is_assessment = kind in _REQUIRED_KINDS or bool(_REQUIRED_ASSESSMENT_RE.search(title))
+        if has_prereq_metadata and not is_assessment:
+            continue
+        tracked.append(bool(completed))
+    return {"completed": sum(tracked), "total": len(tracked)}
 
 
 def _safe_avatar(raw) -> str:

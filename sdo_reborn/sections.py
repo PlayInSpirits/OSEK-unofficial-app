@@ -12,7 +12,7 @@ from bs4 import BeautifulSoup
 from bs4.element import NavigableString
 
 from .activity_forms import UPLOAD_MODULES, ActivityForms, QuizFinishNotFound
-from .client import CourseAccessRevoked, SDOError, parse_events, safe_url
+from .client import CourseAccessRevoked, SDOError, calculate_course_progress, parse_events, safe_url
 from .library import LIBRARY_HOST, WebinarLibrary, public_url
 from .platforms import content_cache
 from .activity_forms.quiz_pages import read_other_pages
@@ -652,14 +652,14 @@ class StudentSections:
             "#region-main .course-content .activityinline .description-inner"
         )
         overview = [project_content(node, url) for node in lead if node.get_text(strip=True)]
-        tracked = [item["completed"] for item in items if item.get("completed") is not None]
+        progress = calculate_course_progress(items)
         if readonly:
             # Show titles/grade only; a viewable historical course is not permission
             # to initiate a new test or submission from this client.
             items = [dict(item, url="") for item in items]
             overview = [{"tag": "p", "attrs": {}, "children": [node.get_text(" ", strip=True)]} for node in lead]
         data = {"items": items, "overview": overview, "readOnly": readonly,
-                "progress": {"completed": sum(tracked), "total": len(tracked)}}
+                "progress": progress}
         if cache_result:
             self._courses[url] = (time.monotonic(), data)
             if len(self._courses) > 50:

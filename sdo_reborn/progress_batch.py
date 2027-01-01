@@ -7,7 +7,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import requests
 
-from .client import SDOError, safe_url
+from .client import SDOError, calculate_course_progress, safe_url
 from .session_priority import STANDARD, BACKGROUND_GET_TIMEOUT, DeferredRead, deferred_result
 
 MAX_ITEMS = 1
@@ -143,8 +143,8 @@ def _measure(client, url, headers, wave):
         if not client._logged_in(html):
             raise SDOError("СДО не подтвердила вход для чтения прогресса")
         # html is always supplied: this parser can't issue a request or login.
-        tracked=[item["completed"] for item in client.topics(url, html=html, confirm_identity=True) if item.get("completed") is not None]
-        return {"ok":True,"data":{"completed":sum(tracked),"total":len(tracked)}}
+        topics = client.topics(url, html=html, confirm_identity=True)
+        return {"ok":True,"data":calculate_course_progress(topics)}
     except DeferredRead:
         return deferred_result()
     except SDOError as e:

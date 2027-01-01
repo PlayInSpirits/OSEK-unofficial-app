@@ -545,6 +545,46 @@ class CourseProgressTests(unittest.TestCase):
         self.assertEqual(sections.course_progress(url, True), {"completed": 2, "total": 2})
         self.assertEqual(client._get.call_count, 2)
 
+    def test_progress_counts_only_required_items_and_prerequisites(self):
+        from sdo_reborn.client import calculate_course_progress
+        items = [
+            {"kind": "раздел", "title": "Раздел 1"},
+            {"kind": "page", "title": "Тема 1.1", "completed": True},
+            {"kind": "page", "title": "Тема 1.2 (дополнительная)", "completed": False},
+            {"kind": "assignauto", "title": "Самостоятельная работа 1.1", "completed": True},
+            {"kind": "assign", "title": "Задание 1", "completed": False},
+            {"kind": "quiz", "title": "Тестовые вопросы", "completed": True, "optional": True},
+            {"kind": "раздел", "title": "Рекомендуемые задания"},
+            {"kind": "assignpractice", "title": "Практическое занятие 1", "completed": False},
+            {"kind": "раздел", "title": "Итоговая аттестация"},
+            {
+                "kind": "quiz",
+                "title": "Итоговое тестирование",
+                "locked": True,
+                "required_topics": ["Тема 1.1", "Задание 1"],
+            },
+        ]
+        # Required: Тема 1.1 (True, prerequisite) + Задание 1 (False, prerequisite & assessment)
+        self.assertEqual(calculate_course_progress(items), {"completed": 1, "total": 2})
+
+    def test_progress_excludes_optional_when_no_prerequisites_exist(self):
+        from sdo_reborn.client import calculate_course_progress
+        items = [
+            {"kind": "assignauto", "title": "Самостоятельная работа 1.1", "completed": False},
+            {"kind": "assign", "title": "Задание 1", "completed": True},
+            {"kind": "quiz", "title": "Итоговое тестирование", "completed": False},
+            {"kind": "page", "title": "Рекомендуемое для выполнения", "completed": True},
+        ]
+        self.assertEqual(calculate_course_progress(items), {"completed": 1, "total": 2})
+
+    def test_progress_handles_only_optional_items_without_error(self):
+        from sdo_reborn.client import calculate_course_progress
+        items = [
+            {"kind": "assignauto", "title": "Самостоятельная работа 1.1", "completed": True},
+            {"kind": "page", "title": "Дополнительный материал", "completed": False},
+        ]
+        self.assertEqual(calculate_course_progress(items), {"completed": 0, "total": 0})
+
 
 class QuizUploadRulesTests(unittest.TestCase):
     def test_rules_follow_attempt_and_limit_only_direct_pdf(self):

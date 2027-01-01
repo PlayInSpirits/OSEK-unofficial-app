@@ -2142,6 +2142,7 @@ function targetText(node) {
 
 function isQuestionContentImage(src) {
   if (!src || typeof src !== 'string') return false;
+  if (/^data:image\/(?:png|jpe?g|webp|gif);base64,/i.test(src)) return src.length <= 6_000_000;
   if (!src.startsWith('https://sdo.i-spo.ru/')) return false;
   return !/\/theme\/image\.php\/|\/unflagged\b|\/flagged\b/i.test(src);
 }

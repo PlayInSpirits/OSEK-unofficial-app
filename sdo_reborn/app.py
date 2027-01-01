@@ -728,7 +728,15 @@ class Bridge:
                 if not isinstance(question, dict):
                     continue
                 for url in question.get("images") or ():
-                    if isinstance(url, str) and url.startswith("https://sdo.i-spo.ru/") and url not in seen_urls:
+                    if not isinstance(url, str):
+                        continue
+                    if url.startswith("data:image/") and ";base64," in url:
+                        header, _, b64_data = url.partition(";base64,")
+                        ctype = header[5:].split(";", 1)[0].strip().lower()
+                        if ctype in {"image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif"} and 0 < len(b64_data) <= 6_000_000:
+                            media[url] = ("image/jpeg" if ctype == "image/jpg" else ctype, b64_data.replace("\n", "").replace("\r", ""))
+                        continue
+                    if url.startswith("https://sdo.i-spo.ru/") and url not in seen_urls:
                         seen_urls.append(url)
                         if len(seen_urls) >= 12:
                             break
