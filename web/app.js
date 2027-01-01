@@ -1609,7 +1609,10 @@ function makeActivityWidget(widget) {
     answer.append(caption);
     label.append(input, answer);
   } else {
-    label.append(element('span', '', widget.label), input);
+    const cleanLabel = /\{\s*\$[a-zа-яё0-9_]+\s*\}|\$a\b/i.test(widget.label || '')
+      ? 'Пропуск'
+      : widget.label;
+    label.append(element('span', '', cleanLabel), input);
   }
   return label;
 }
@@ -2188,9 +2191,15 @@ function otherQuizQuestions(group, startId) {
     });
   }
   const inputs = group.widgets.filter(w => w.kind === 'text' || w.kind === 'number');
-  if (text && inputs.length === 1) {
-    return [{id: startId, question: text, multiple: false, answerType: 'text',
-      ...(qImages.length ? {images: qImages} : {}), options: []}];
+  if (text && inputs.length >= 1) {
+    return inputs.map((widget, index) => ({
+      id: startId + index,
+      question: inputs.length === 1 ? text : text + '\n\n[Поле ввода: ' + (widget.label || ('Пропуск ' + (index + 1))) + ']',
+      multiple: false,
+      answerType: 'text',
+      ...(qImages.length ? {images: qImages} : {}),
+      options: [],
+    }));
   }
   return [];
 }
@@ -2385,7 +2394,7 @@ function renderActivityForm(data, reading) {
         const opts = widget.options.filter(o => o.label?.trim()).map(o => ({text: o.label.trim(), value: o.value}));
         selects.push({control, label: widget.label || ('Пропуск ' + (selects.length + 1)), options: opts});
       } else if (group.question && (widget.kind === 'text' || widget.kind === 'number')) {
-        textInputs.push({control, kind: widget.kind});
+        textInputs.push({control, kind: widget.kind, label: widget.label || ('Пропуск ' + (textInputs.length + 1))});
       }
     }
     const questionText = target.querySelector('.activity-question-text');
@@ -2430,13 +2439,15 @@ function renderActivityForm(data, reading) {
           choices: sel.options.map(o => ({control: sel.control, kind: 'select-option', text: o.text})),
         });
       });
-    } else if (group.question && baseText && !choices.length && !selects.length && textInputs.length === 1) {
-      quizQuestions.push({
-        question: baseText,
-        inputControl: textInputs[0].control,
-        answerType: 'text',
-        images: qImages,
-        choices: [],
+    } else if (group.question && baseText && !choices.length && !selects.length && textInputs.length >= 1) {
+      textInputs.forEach((entry, idx) => {
+        quizQuestions.push({
+          question: textInputs.length === 1 ? baseText : baseText + '\n\n[Поле ввода: ' + (entry.label || ('Пропуск ' + (idx + 1))) + ']',
+          inputControl: entry.control,
+          answerType: 'text',
+          images: qImages,
+          choices: [],
+        });
       });
     }
     if (group.question) controls.append(target);

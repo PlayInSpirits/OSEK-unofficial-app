@@ -170,7 +170,7 @@ class ActivityForms:
                         continue
                     name = node["name"]
                     label, labels = answer_label(node, form)
-                    if re.search(r"\{\$a\}", label) or (
+                    if re.search(r"\{\s*\$[a-zа-яё0-9_]+\s*\}|\$a\b", label, re.IGNORECASE) or (
                         is_gap and (label == "Ответ" or re.fullmatch(r"(?:blank|пропуск)\s*\d+(?:\s+(?:вопрос|question)\s*\d+)?", label, re.IGNORECASE))
                     ):
                         gap_index += 1
