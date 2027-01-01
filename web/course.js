@@ -64,9 +64,16 @@ function colorQuizGrades(content, url) {
       const row = rows.find(r => r.cells.length >= 2 && labelRe.test(r.cells[0].textContent.trim()));
       return row ? row.cells[1].textContent.replace(/\s+/g, ' ').trim() : '';
     };
-    const answerState = rowValue(/^(?:состояние\s+ответа|ответ\s+на\s+задание)/i);
+    const findRow = labelRe => rows.find(r => r.cells.length >= 2 && labelRe.test(r.cells[0].textContent.trim()));
+    const answerRow = findRow(/^(?:состояние\s+ответа|ответ\s+на\s+задание)/i);
+    const answerCell = answerRow?.cells[1];
+    const answerState = answerCell ? answerCell.textContent.replace(/\s+/g, ' ').trim() : '';
+    const hasAnswerFile = Boolean(answerCell && (
+      answerCell.querySelector('a[href*="/pluginfile.php/"]')
+      || /\.(?:docx?|pdf|zip|rar|7z|rtf|odt|txt|xlsx?|pptx?|jpe?g|png)\b/i.test(answerState)
+    ));
     const gradeState = rowValue(/^(?:состояние\s+оценивани|оценка)/i);
-    const hasSubmitted = /отправлено\s+для\s+оценивани|ответ\s+прикрепл[её]н|на\s+проверк[еи]|ожидает\s+проверк|submitted\s+for\s+grading/i.test(answerState)
+    const hasSubmitted = (/отправлено\s+для\s+оценивани|ответ\s+прикрепл[её]н|на\s+проверк[еи]|ожидает\s+проверк|submitted\s+for\s+grading/i.test(answerState) || hasAnswerFile)
       && !/не\s+отправлено|нет\s+ответа|черновик/i.test(answerState);
     const assignMark = numericResult(gradeState);
     const graded = /оценено|зачт[её]но|не\s+зачт[её]но/i.test(gradeState) && !/не\s+оценено/i.test(gradeState);

@@ -718,8 +718,37 @@ class Bridge:
 
     @_protect_inflight
     def study_ai(self, scope, payload, cached_only=False):
+        import base64
+        from .study_ai import _quiz_media
         kind = "quiz" if isinstance(payload, dict) and "questions" in payload else "question"
-        return self._study_ai.run(self.client.username, kind, scope, payload, self._study_config(), cached_only)
+        media = {}
+        if kind == "quiz" and not cached_only:
+            seen_urls = []
+            for question in payload.get("questions", []) if isinstance(payload.get("questions"), list) else ():
+                if not isinstance(question, dict):
+                    continue
+                for url in question.get("images") or ():
+                    if isinstance(url, str) and url.startswith("https://sdo.i-spo.ru/") and url not in seen_urls:
+                        seen_urls.append(url)
+                        if len(seen_urls) >= 12:
+                            break
+                if len(seen_urls) >= 12:
+                    break
+            for url in seen_urls:
+                try:
+                    with self._lock.hold(priority=ACTIVE_WORK):
+                        resp = self.client._authenticated_response(url)
+                    ctype = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                    if ctype in {"image/jpeg", "image/png", "image/webp", "image/gif"} and 0 < len(resp.content) <= 4 * 1024 * 1024:
+                        media[url] = (ctype, base64.b64encode(resp.content).decode("ascii"))
+                except Exception:
+                    continue
+        prev_media = getattr(_quiz_media, "images", None)
+        _quiz_media.images = media if media else None
+        try:
+            return self._study_ai.run(self.client.username, kind, scope, payload, self._study_config(), cached_only)
+        finally:
+            _quiz_media.images = prev_media
 
     @_protect_inflight
     def study_pdf_topics(self, topics, mode="generate"):
