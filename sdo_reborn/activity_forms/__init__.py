@@ -263,9 +263,24 @@ class ActivityForms:
                 if questions and is_ddwtos and question is not None:
                     qclone = BeautifulSoup(str(question), "html.parser").select_one(".qtext")
                     if qclone is not None:
+                        for hidden_node in qclone.select(".accesshide, .sr-only"):
+                            hidden_node.decompose()
                         for drop_idx, drop in enumerate(qclone.select(".drop"), 1):
                             place_num = _ddwtos_class_num(drop.get("class", []), "place") or drop_idx
-                            drop.replace_with(f" [Пропуск {place_num}] ")
+                            parent_p = drop.parent if drop.parent and drop.parent.name in {"p", "div", "li"} else None
+                            surrounding = ""
+                            if parent_p is not None:
+                                other = " ".join(
+                                    t.strip() for t in parent_p.find_all(string=True)
+                                    if t.parent is not drop and drop not in t.parents
+                                ).replace("\xa0", " ").strip()
+                                surrounding = other
+                            if parent_p is not None and not surrounding and not parent_p.select("img"):
+                                drop.replace_with("")
+                                if not parent_p.select(".drop, img") and not parent_p.get_text(" ", strip=True).replace("\xa0", "").strip():
+                                    parent_p.decompose()
+                            else:
+                                drop.replace_with(f" ___ ({place_num}) ")
                         question = qclone
                 if questions and question is None:
                     formulation = area.select_one(".formulation")
@@ -283,7 +298,19 @@ class ActivityForms:
                                 if ckind not in {"text", "password", "number", "checkbox", "radio", "textarea", "select"}:
                                     continue
                                 marker_index += 1
-                                control.replace_with(f" [Пропуск {marker_index}] ")
+                                block = control.find_parent(["p", "div"])
+                                block_text = ""
+                                if block is not None and block is not clone:
+                                    block_text = " ".join(
+                                        t.strip() for t in block.find_all(string=True)
+                                        if t.parent is not control and control not in t.parents
+                                    ).replace("\xa0", " ").strip()
+                                if block is not None and block is not clone and not block.select("img, table") and re.fullmatch(r"(?:ответ|answer)?[:\s]*", block_text, re.IGNORECASE):
+                                    control.decompose()
+                                    if not block.select("input, select, textarea, img, table"):
+                                        block.decompose()
+                                else:
+                                    control.replace_with(f" ___ ({marker_index}) ")
                             question = clone
                 groups.append({"content": project(question, url) if question else "", "widgets": widgets, "question": bool(questions)})
             token = uuid4().hex

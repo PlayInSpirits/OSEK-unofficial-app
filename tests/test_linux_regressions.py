@@ -701,8 +701,9 @@ class MultianswerClozeTests(unittest.TestCase):
         self.assertEqual([w["label"] for w in group["widgets"]], ["Пропуск 1", "Пропуск 2"])
         text = json.dumps(group["content"], ensure_ascii=False)
         self.assertIn("Первый термин:", text)
-        self.assertIn("[Пропуск 1]", text)
-        self.assertIn("[Пропуск 2]", text)
+        self.assertIn("___ (1)", text)
+        self.assertIn("___ (2)", text)
+        self.assertNotIn("Пропуск", text)
         self.assertNotIn("{$a}", text)
         self.assertNotIn("Текст вопроса", text)
 
@@ -769,8 +770,7 @@ class DdwtosQuestionTests(unittest.TestCase):
         ])
         self.assertEqual(widgets[2]["value"], "1")
         text = json.dumps(group["content"], ensure_ascii=False)
-        self.assertIn("[Пропуск 1]", text)
-        self.assertIn("[Пропуск 3]", text)
+        self.assertNotIn("Пропуск", text)
         self.assertNotIn("Blank 1", text)
         handler.submit(forms[0]["token"], 0, {"q200:1_p1": "2", "q200:1_p2": "1", "q200:1_p3": "1"}, [])
         sent = client._request.call_args.kwargs["data"]
